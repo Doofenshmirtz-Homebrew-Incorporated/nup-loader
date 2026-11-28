@@ -614,7 +614,7 @@ Result vfsRomfsRead(VfsRomfs* r, u64 offset, void* dst, u64 size, u64* out_got) 
         return 0;
 
     u64 remain = size;
-    if (offset + remain > r->total_size)
+    if (remain > r->total_size - offset)
         remain = r->total_size - offset;
 
     u8* out = (u8*)dst;
