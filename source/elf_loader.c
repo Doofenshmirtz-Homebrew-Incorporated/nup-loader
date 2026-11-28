@@ -1368,7 +1368,8 @@ static bool stub_sdk_mutex_is_locked(const u32* mutex) {
 static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
                              const NupElf64_Rela* table, u64 bytes,
                              SymbolHookFn hook_fn, u32* unresolved, u32* logged_unres) {
-    if (!table || bytes == 0)
+    if (!mod || !table || bytes == 0 || !mod->nso_base ||
+        mod->total_size > UINT64_MAX - mod->nso_base)
         return;
     const NupElf64_Sym* syms = (const NupElf64_Sym*)mod->symtab;
     const u64 count = bytes / sizeof(NupElf64_Rela);
@@ -1376,7 +1377,8 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
         const u32 type = ELF64_R_TYPE(table[i].r_info);
         const u32 sym_idx = ELF64_R_SYM(table[i].r_info);
         const u64 off = table[i].r_offset;
-        if (off < mod->data_mem_off || off + 8 > mod->total_size)
+        if (off < mod->data_mem_off || off > mod->total_size ||
+            mod->total_size - off < sizeof(u64))
             continue;
         u64* slot = (u64*)(uintptr_t)(mod->nso_base + off);
 
@@ -1385,7 +1387,7 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
             continue;
         }
         if (type == R_AARCH64_TLSDESC) {
-            if (off + 16 <= mod->total_size) {
+            if (mod->total_size - off >= 2 * sizeof(u64)) {
                 u64 tls_addr = 0;
                 if (g_tls_cursor + 0x1000 <= sizeof(g_tls_fallback)) {
                     tls_addr = (u64)(uintptr_t)&g_tls_fallback[g_tls_cursor];
