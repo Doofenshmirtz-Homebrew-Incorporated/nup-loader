@@ -888,7 +888,12 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
     out->rodata_off = rm;
     out->rodata_size = ro_seg_sz;
     out->data_mem_off = dm;
-    out->total_size = dm + data_seg_sz + bss_seg_sz;
+    // total_size must not exceed the actually-allocated region. In audit mode
+    // (bss_buf == NULL) the bss segment is NOT backed by memory, so counting it
+    // here would let parse_mod0() read up to bss_seg_sz bytes past the end of
+    // buf. apply_rela_table()/init_module_object() run only after a mapped load
+    // with a non-empty BSS, where the full size stays valid.
+    out->total_size = dm + data_seg_sz + (out->bss_buf ? bss_seg_sz : 0);
 
     if (!parse_mod0(out)) {
         if (!map_executable) {
