@@ -120,7 +120,9 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
     // Place thunks in existing .text tail slack if it fits, else fail gracefully (Loader keeps rm fixed)
     const u32 thunk_bytes = svc_cnt * 44u;
     const u32 slack_start = (ts + 7u) & ~7u;
-    if (slack_start + thunk_bytes > rm) {
+    // Thunks are written into text_raw, which is only page_align(ts) + 0x1000 bytes.
+    const u64 text_cap = (u64)page_align32(ts) + 0x1000u;
+    if ((u64)slack_start + thunk_bytes > rm || (u64)slack_start + thunk_bytes > text_cap) {
         nupLogf("[native-boot] sdk .text slack too small (%u < %u for %u SVCs)\n",
                 rm - slack_start, thunk_bytes, svc_cnt);
         free(text_raw); free(ro_raw); free(data_raw);
@@ -280,19 +282,23 @@ static Result write_pfs0(FsFileSystem* sd, const char* out_path, PfsEntry* items
         memcpy(hdr + 16 + count * 24 + items[i].name_off, items[i].name, strlen(items[i].name) + 1);
     }
 
-    nupRawFsDeleteFile(sd, out_path);
-    Result rc = nupRawFsCreateFile(sd, out_path, (s64)total_sz, 0);
+    // Build the package next to the target and only replace it once it is complete,
+    // so a failed write doesn't leave the user without any next.nsp.
+    char tmp_path[FS_MAX_PATH];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.part", out_path);
+    nupRawFsDeleteFile(sd, tmp_path);
+    Result rc = nupRawFsCreateFile(sd, tmp_path, (s64)total_sz, 0);
     if (R_FAILED(rc)) { free(hdr); return rc; }
 
     FsFile out = {};
-    rc = nupRawFsOpenFile(sd, out_path, FsOpenMode_Write, &out);
-    if (R_FAILED(rc)) { free(hdr); return rc; }
+    rc = nupRawFsOpenFile(sd, tmp_path, FsOpenMode_Write, &out);
+    if (R_FAILED(rc)) { free(hdr); nupRawFsDeleteFile(sd, tmp_path); return rc; }
 
     rc = nupRawFileWrite(&out, 0, hdr, hdr_sz, FsWriteOption_None);
     free(hdr);
 
     u8* xfer = (u8*)malloc(0x100000);
-    if (!xfer) { serviceClose(&out.s); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
+    if (!xfer) { serviceClose(&out.s); nupRawFsDeleteFile(sd, tmp_path); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
 
     for (u32 i = 0; i < count && R_SUCCEEDED(rc); i++) {
         const u64 dst_base = hdr_sz + items[i].data_off;
@@ -314,7 +320,11 @@ static Result write_pfs0(FsFileSystem* sd, const char* out_path, PfsEntry* items
                 if (R_SUCCEEDED(rc) && got > 0)
                     rc = nupRawFileWrite(&out, (s64)(dst_base + done), xfer, got, FsWriteOption_None);
                 done += got;
-                if (got == 0) break;
+                if (R_SUCCEEDED(rc) && got == 0) {
+                    // Source shorter than its recorded size: don't ship a truncated package.
+                    rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+                    break;
+                }
             }
             serviceClose(&in.s);
         }
@@ -323,7 +333,12 @@ static Result write_pfs0(FsFileSystem* sd, const char* out_path, PfsEntry* items
     free(xfer);
     nupRawFileFlush(&out);
     serviceClose(&out.s);
-    return rc;
+    if (R_FAILED(rc)) {
+        nupRawFsDeleteFile(sd, tmp_path);
+        return rc;
+    }
+    nupRawFsDeleteFile(sd, out_path);
+    return nupRawFsRenameFile(sd, tmp_path, out_path);
 }
 
 Result nupArmNativeLoaderBoot(FsFileSystem* sd, const NupEntry* entry,
