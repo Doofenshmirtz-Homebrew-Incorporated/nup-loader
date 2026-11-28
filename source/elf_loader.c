@@ -1307,23 +1307,39 @@ static u32 apply_relr(const LoadedModule* mod) {
     if (!mod->relr || !mod->relrsz)
         return 0;
     const u64 count = mod->relrsz / sizeof(u64);
-    u64* where = NULL;
+    // Track the target as a module offset so every write can be checked
+    // against the mapped image [0, total_size).
+    u64 where = 0;
+    bool have_where = false;
     u32 applied = 0;
     for (u64 i = 0; i < count; i++) {
         const u64 entry = mod->relr[i];
         if ((entry & 1) == 0) {
-            where = (u64*)(uintptr_t)(mod->nso_base + entry);
-            *where++ += mod->nso_base;
+            if (entry > mod->total_size || mod->total_size - entry < sizeof(u64)) {
+                nupLogf("  WARN RELR target +0x%llx out of range in %s\n",
+                        (unsigned long long)entry, mod->name);
+                have_where = false;
+                continue;
+            }
+            *(u64*)(uintptr_t)(mod->nso_base + entry) += mod->nso_base;
+            where = entry + sizeof(u64);
+            have_where = true;
             applied++;
-        } else if (where) {
+        } else if (have_where) {
             u64 bitmap = entry >> 1;
             for (u64 bit = 0; bitmap != 0; bit++, bitmap >>= 1) {
-                if (bitmap & 1) {
-                    where[bit] += mod->nso_base;
-                    applied++;
+                if (!(bitmap & 1))
+                    continue;
+                const u64 off = where + bit * sizeof(u64);
+                if (off > mod->total_size || mod->total_size - off < sizeof(u64)) {
+                    nupLogf("  WARN RELR target +0x%llx out of range in %s\n",
+                            (unsigned long long)off, mod->name);
+                    continue;
                 }
+                *(u64*)(uintptr_t)(mod->nso_base + off) += mod->nso_base;
+                applied++;
             }
-            where += 63;
+            where += 63 * sizeof(u64);
         }
     }
     return applied;
