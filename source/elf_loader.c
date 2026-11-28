@@ -396,13 +396,14 @@ u32 elfPatchNroSvcs(u8* nro_buf, u64 nro_size, const char* tag) {
     memcpy(&text_off, nro_buf + 0x20, 4);
     memcpy(&text_sz,  nro_buf + 0x24, 4);
     memcpy(&ro_off,   nro_buf + 0x28, 4);
-    if (text_sz == 0 || (u64)text_off + text_sz > nro_size || ro_off < text_off + text_sz)
+    const u64 text_end = (u64)text_off + text_sz;
+    if (text_sz == 0 || text_end > nro_size || ro_off < text_end || ro_off > nro_size)
         return 0;
 
     // Scan for intercepted svc #n instructions after the 0x80-byte NRO header
     const u32 scan_start = (text_off == 0 && text_sz > 0x80u) ? 0x80u : 0u;
     u32 count = 0;
-    for (u32 off = scan_start; off + 4 <= text_sz; off += 4) {
+    for (u64 off = scan_start; off + 4ull <= (u64)text_sz; off += 4) {
         u32 w = 0;
         memcpy(&w, nro_buf + text_off + off, 4);
         if ((w & 0xFFE0001Fu) != 0xD4000001u)
@@ -416,7 +417,7 @@ u32 elfPatchNroSvcs(u8* nro_buf, u64 nro_size, const char* tag) {
         return 0;
 
     // Find trailing zero-padding at the end of .text before ro_off
-    u32 code_end = text_off + text_sz;
+    u64 code_end = (u64)text_off + text_sz;
     while (code_end > text_off + 0x80u) {
         u32 prev = 0;
         memcpy(&prev, nro_buf + code_end - 4, 4);
@@ -426,14 +427,15 @@ u32 elfPatchNroSvcs(u8* nro_buf, u64 nro_size, const char* tag) {
     }
     const u64 thunk_base = (code_end + 7ull) & ~7ull;
     const u64 lit_off = thunk_base + (u64)count * 24ull;
-    if (lit_off + 8ull > (u64)ro_off) {
+    if (lit_off + 8ull > (u64)ro_off || lit_off + 8ull > nro_size) {
+        const u64 slack = (u64)ro_off > thunk_base ? (u64)ro_off - thunk_base : 0;
         nupLogf("[svc-patch] dynamic NRO '%s': %u SVC(s) found but only %lluB slack in .text\n",
-                tag ? tag : "nro", count, (unsigned long long)((u64)ro_off - thunk_base));
+                tag ? tag : "nro", count, (unsigned long long)slack);
         return 0;
     }
 
     u32 idx = 0;
-    for (u32 off = scan_start; off + 4 <= text_sz; off += 4) {
+    for (u64 off = scan_start; off + 4ull <= (u64)text_sz && idx < count; off += 4) {
         u32 w = 0;
         memcpy(&w, nro_buf + text_off + off, 4);
         if ((w & 0xFFE0001Fu) != 0xD4000001u)
