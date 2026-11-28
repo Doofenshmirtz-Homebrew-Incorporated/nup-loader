@@ -15,6 +15,9 @@ Download the newest non-prerelease (**Latest**) release from each repo:
 - [ounce-hbmenu](https://github.com/Doofenshmirtz-Homebrew-Incorporated/ounce-hbmenu/releases/latest) — `ounce-hbmenu.zip`
 - [nup-loader](https://github.com/Doofenshmirtz-Homebrew-Incorporated/nup-loader/releases/latest) — `nup-loader.zip`
 
+### Optional, if you wanna stay Up-To-Date and download Homebrew
+- [brewstore](https://github.com/HerXayah/brewstore/releases/latest) - brewstore.nro
+
 Each release has a `SHA256SUMS.txt`; run `sha256sum -c SHA256SUMS.txt` beside the
 downloads before copying anything to the SD card.
 
