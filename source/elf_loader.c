@@ -206,7 +206,7 @@ static bool parse_mod0(LoadedModule* mod) {
     const u8* base = (const u8*)(uintptr_t)mod->nso_base;
     u32 mod_off = 0;
     memcpy(&mod_off, base + 4, 4);
-    if (mod_off == 0 || mod_off + 0x1c > mod->total_size)
+    if (mod_off == 0 || (u64)mod_off + 0x1c > mod->total_size)
         return false;
     if (memcmp(base + mod_off, "MOD0", 4) != 0)
         return false;
@@ -214,13 +214,23 @@ static bool parse_mod0(LoadedModule* mod) {
     memcpy(&dyn_rel, base + mod_off + 4, 4);
     memcpy(&mod_obj_rel, base + mod_off + 0x18, 4);
     mod->mod0_off = mod_off;
-    mod->dynamic_off = (u64)((s64)mod_off + (s64)dyn_rel);
-    mod->module_object_off = mod_obj_rel ? (u64)((s64)mod_off + (s64)mod_obj_rel) : 0;
+    // Compute the dynamic / module-object offsets in 64-bit and bound them against the
+    // image, so a negative rel or an out-of-range value cannot point past total_size.
+    const s64 dyn_rel64 = (s64)mod_off + (s64)dyn_rel;
+    if (dyn_rel64 < 0 || (u64)dyn_rel64 > mod->total_size)
+        return false;
+    mod->dynamic_off = (u64)dyn_rel64;
+    const s64 mod_obj64 = (s64)mod_off + (s64)mod_obj_rel;
+    mod->module_object_off = (mod_obj_rel && mod_obj64 >= 0 && (u64)mod_obj64 <= mod->total_size)
+                             ? (u64)mod_obj64 : 0;
     const NupElf64_Dyn* dyn = (const NupElf64_Dyn*)(base + mod->dynamic_off);
 
     const u32* hash = NULL;
     u64 symtab_off = 0, strtab_off = 0;
     for (u32 i = 0; i < 128; i++) {
+        // Bound each dynamic entry read against the image size before dereferencing dyn[i].
+        if ((u64)mod->dynamic_off + (u64)(i + 1) * sizeof(NupElf64_Dyn) > mod->total_size)
+            break;
         if (dyn[i].d_tag == DT_NULL)
             break;
         switch (dyn[i].d_tag) {
@@ -249,7 +259,11 @@ static bool parse_mod0(LoadedModule* mod) {
     mod->strtab = (const char*)(base + strtab_off);
     mod->symtab = base + symtab_off;
     if (hash) {
-        mod->sym_count = hash[1];
+        // Bound the two-word SysV hash header before reading hash[1] (nbucket);
+        // offsets are relative to base, so compare against total_size directly.
+        // Compare in reverse order to avoid wrapping when sysv_hash_off is huge.
+        if (mod->total_size >= 2 * sizeof(u32) && mod->sysv_hash_off <= mod->total_size - 2 * sizeof(u32))
+            mod->sym_count = hash[1];
     } else if (strtab_off > symtab_off) {
         mod->sym_count = (u32)((strtab_off - symtab_off) / sizeof(NupElf64_Sym));
     }
