@@ -1358,6 +1358,10 @@ static bool handle_sm_ipc(u64* regs, Handle h, u8* m, const u8* req_buf, bool wi
     ParsedIpc req;
     if (!parse_ipc_request(req_buf, false, &req))
         return false;
+    // Control requests (clone etc.) must keep the new session tracked, and a
+    // control cmd 1 (CopyFromCurrentDomain) is not GetService.
+    if (req.type == 5u || req.type == 7u)
+        return forward_control_track(regs, h, m, &req, with_user_buf, ubuf_sz);
     // sm: GetService is CMIF cmd 1 or TIPC type 17 (cmd 1)
     if (req.cmd != 1u || req.raw_in_bytes < 8)
         return false;
