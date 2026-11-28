@@ -1470,7 +1470,7 @@ static bool handle_bcat_ipc(u64* regs, Handle h, u8* m, const u8* req_buf, bool 
     return true;
 }
 
-static bool handle_ldr_ro_ipc(u64* regs, u8* m, const u8* req_buf) {
+static bool handle_ldr_ro_ipc(u64* regs, u8* m, const u8* req_buf, bool with_user_buf, u64 ubuf_sz) {
     const Handle ready = smGetServiceOverride(smEncodeName("ldr:ro"));
     if (ready == INVALID_HANDLE)
         return false;
@@ -1495,14 +1495,15 @@ static bool handle_ldr_ro_ipc(u64* regs, u8* m, const u8* req_buf) {
         if (nro_src >= 0x10000ull && nro_sz >= 0x80ull &&
             R_SUCCEEDED(svcQueryMemory(&mi, &pi, nro_src)) &&
             (mi.perm & (Perm_R | Perm_W)) == (Perm_R | Perm_W) &&
-            nro_src + nro_sz <= mi.addr + mi.size) {
+            nro_src >= mi.addr && nro_sz <= mi.addr + mi.size - nro_src) {
             if (elfPatchNroSvcs((u8*)(uintptr_t)nro_src, nro_sz, "ro_dynamic") > 0)
                 armDCacheFlush((void*)(uintptr_t)nro_src, (size_t)nro_sz);
         }
         // Restore IPC request buffer before forwarding to ldr:ro (elfPatchNroSvcs may have logged)
         memcpy(m, req_buf, 0x100);
     }
-    const Result rc = svcSendSyncRequest(ready);
+    const Result rc = with_user_buf ? svcSendSyncRequestWithUserBuffer(m, ubuf_sz, ready)
+                                    : svcSendSyncRequest(ready);
     if (req.cmd == 0u && R_SUCCEEDED(rc)) {
         u8 reply_copy[0x100];
         memcpy(reply_copy, m, sizeof(reply_copy));
@@ -2203,7 +2204,7 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         if (snap.kind == SESS_SM)
             handled = handle_sm_ipc(regs, h, m, req_buf, with_ubuf, ubuf_sz);
         else if (snap.kind == SESS_LDR_RO)
-            handled = handle_ldr_ro_ipc(regs, m, req_buf);
+            handled = handle_ldr_ro_ipc(regs, m, req_buf, with_ubuf, ubuf_sz);
         else if (snap.kind == SESS_AOC)
             handled = handle_aoc_ipc(regs, h, m, req_buf, snap.is_domain, with_ubuf, ubuf_sz);
         else if (snap.kind == SESS_FSP_SRV)
