@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "trace.h"
 #include "log.h"
+#include "nup.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -34,6 +35,9 @@ static bool g_trace_enabled = false;
 static const ModuleSet* g_trace_mods = NULL;
 static TraceSlot g_slots[NUP_TRACE_MAX_SLOTS];
 static u32 g_slot_count = 0;
+// alloc_slot() can run on game threads (nvnDeviceGetProcAddress hook) at the
+// same time as the loader thread, so slot allocation is serialized.
+static NupSpinLock g_slot_lock;
 static u32 g_overflow_count = 0;
 
 // Persistent string copies for dynamic procs (e.g. nvnDeviceGetProcAddress) whose
@@ -172,7 +176,7 @@ bool nupTraceShouldWrap(const char* mod_name, const char* name) {
     return false;
 }
 
-static u64 alloc_slot(const char* mod_name, const char* sym_name, u64 target_addr, bool copy_name) {
+static u64 alloc_slot_locked(const char* mod_name, const char* sym_name, u64 target_addr, bool copy_name) {
     for (u32 i = 0; i < g_slot_count; i++) {
         if (g_slots[i].target == target_addr && strcmp(g_slots[i].name, sym_name) == 0) {
             return (u64)(uintptr_t)(nup_trace_tramp_table + (size_t)i * 8u);
@@ -199,13 +203,22 @@ static u64 alloc_slot(const char* mod_name, const char* sym_name, u64 target_add
         }
     }
 
-    const u32 idx = g_slot_count++;
+    const u32 idx = g_slot_count;
     g_slots[idx].target = target_addr;
     g_slots[idx].name = stored_name;
     g_slots[idx].mod_name = mod_name ? mod_name : "?";
     g_slots[idx].hits = 0;
     g_slots[idx].logged = 0;
+    // Publish the slot only once it is filled in (nupTraceRecord reads it lock-free).
+    __atomic_store_n(&g_slot_count, idx + 1u, __ATOMIC_RELEASE);
     return (u64)(uintptr_t)(nup_trace_tramp_table + (size_t)idx * 8u);
+}
+
+static u64 alloc_slot(const char* mod_name, const char* sym_name, u64 target_addr, bool copy_name) {
+    nupSpinLock(&g_slot_lock);
+    const u64 tramp = alloc_slot_locked(mod_name, sym_name, target_addr, copy_name);
+    nupSpinUnlock(&g_slot_lock);
+    return tramp;
 }
 
 u64 nupTraceWrapPlt(const char* mod_name, const char* sym_name, u64 target_addr) {
@@ -245,7 +258,7 @@ u64 nupTraceWrapDynamicProc(const char* source, const char* proc_name, u64 targe
 // Preserves target pointer untouched (including any PAC bits on target).
 // Must remain 100% lock-free, syscall-free, heap-free, and TLS/newlib-free!
 u64 nupTraceRecord(u32 slot_idx, u64 lr, u64 x0, u64 x1, u64 x2, u64 x3) {
-    if (slot_idx >= g_slot_count)
+    if (slot_idx >= __atomic_load_n(&g_slot_count, __ATOMIC_ACQUIRE))
         return 0;
     TraceSlot* s = &g_slots[slot_idx];
     const u64 target = s->target;
