@@ -135,13 +135,40 @@ static bool sd_dir_exists(const char* path) {
     return R_SUCCEEDED(nupRawFsGetEntryType(g_sd, path, &et)) && et == FsDirEntryType_Dir;
 }
 
-static void format_sd_subpath(const char* root, const char* rel, char* out, size_t out_sz) {
+// True if any '/'-separated component of p is exactly "..".
+static bool path_has_dotdot(const char* p) {
+    while (*p) {
+        const char* end = strchr(p, '/');
+        const size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n == 2 && p[0] == '.' && p[1] == '.')
+            return true;
+        if (!end)
+            break;
+        p = end + 1;
+    }
+    return false;
+}
+
+// True if rel resolves to the root itself (only '/' and "." components).
+static bool path_is_root(const char* rel) {
+    for (const char* p = rel ? rel : ""; *p; p++) {
+        if (*p == '/')
+            continue;
+        if (*p == '.' && (p[1] == '/' || p[1] == '\0'))
+            continue;
+        return false;
+    }
+    return true;
+}
+
+static bool format_sd_subpath(const char* root, const char* rel, char* out, size_t out_sz) {
     const char* p = rel ? rel : "";
     while (*p == '/') p++;
     // Reject path traversal
-    if (strstr(p, "..") != NULL) {
-        snprintf(out, out_sz, "%s", root);
-        return;
+    if (path_has_dotdot(p)) {
+        if (out_sz)
+            out[0] = '\0';
+        return false;
     }
     if (*p)
         snprintf(out, out_sz, "%s/%s", root, p);
@@ -150,6 +177,7 @@ static void format_sd_subpath(const char* root, const char* rel, char* out, size
     size_t len = strlen(out);
     while (len > 1 && out[len - 1] == '/')
         out[--len] = '\0';
+    return true;
 }
 
 static void ensure_sd_dir_recursive(const char* path) {
@@ -945,7 +973,7 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
         case 0: { // CreateFile(u32 opt, u32 pad, s64 size)
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             const u32 opt = rd32(req->raw_in + 0);
             const s64 sz = (s64)rd64(req->raw_in + 8);
             const Result rc = nupRawFsCreateFile(g_sd, sd1, sz, opt);
@@ -955,28 +983,30 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
         case 1: { // DeleteFile
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             write_cmif_reply(m, dom, nupRawFsDeleteFile(g_sd, sd1), NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
         case 2: { // CreateDirectory
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             write_cmif_reply(m, dom, nupRawFsCreateDir(g_sd, sd1), NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
         case 3: { // DeleteDirectory
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (path_is_root(rel1)) { write_cmif_reply(m, dom, FS_RC_PERMISSION_DENIED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             write_cmif_reply(m, dom, nupRawFsDeleteDir(g_sd, sd1), NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
         case 4: { // DeleteDirectoryRecursively
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (path_is_root(rel1)) { write_cmif_reply(m, dom, FS_RC_PERMISSION_DENIED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             write_cmif_reply(m, dom, nupRawFsDeleteDirRec(g_sd, sd1), NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
@@ -984,8 +1014,8 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
             read_ipc_path(req, 1, rel2, sizeof(rel2));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
-            format_sd_subpath(obj->sd_root, rel2, sd2, sizeof(sd2));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
+            if (!format_sd_subpath(obj->sd_root, rel2, sd2, sizeof(sd2))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             write_cmif_reply(m, dom, nupRawFsRenameFile(g_sd, sd1, sd2), NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
@@ -993,14 +1023,14 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
             read_ipc_path(req, 1, rel2, sizeof(rel2));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
-            format_sd_subpath(obj->sd_root, rel2, sd2, sizeof(sd2));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
+            if (!format_sd_subpath(obj->sd_root, rel2, sd2, sizeof(sd2))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             write_cmif_reply(m, dom, nupRawFsRenameDir(g_sd, sd1, sd2), NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
         case 7: { // GetEntryType
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             u32 et = 0;
             const Result rc = nupRawFsGetEntryType(g_sd, sd1, &et);
             write_cmif_reply(m, dom, rc, &et, sizeof(et), 0, INVALID_HANDLE, INVALID_HANDLE);
@@ -1013,7 +1043,7 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
                 return true;
             }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             const u32 sd_mode = obj->read_only ? FsOpenMode_Read
                                                : (mode & (FsOpenMode_Read | FsOpenMode_Write | FsOpenMode_Append));
             FsFile f = {};
@@ -1043,7 +1073,7 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
         case 9: { // OpenDirectory(u32 mode) -> IDirectory
             const u32 mode = rd32(req->raw_in + 0);
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             FsDir d = {};
             const Result rc = nupRawFsOpenDir(g_sd, sd1, mode, &d);
             if (R_FAILED(rc)) {
@@ -1084,7 +1114,7 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
         case 13: { // CleanDirectoryRecursively
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             read_ipc_path(req, 0, rel1, sizeof(rel1));
-            format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1));
+            if (!format_sd_subpath(obj->sd_root, rel1, sd1, sizeof(sd1))) { write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             write_cmif_reply(m, dom, nupRawFsCleanDirRec(g_sd, sd1), NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
