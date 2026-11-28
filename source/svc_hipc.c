@@ -2121,6 +2121,11 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         if (!g_host_heap_keep)
             return 0;
         const u64 req_sz = regs[1];
+        if (req_sz > (u64)SIZE_MAX - g_host_heap_keep) {
+            regs[0] = MAKERESULT(Module_Kernel, KernelError_InvalidSize);
+            regs[1] = 0;
+            return 1;
+        }
         void* base = NULL;
         const Result rc = svcSetHeapSize(&base, (size_t)(g_host_heap_keep + req_sz));
         if (R_SUCCEEDED(rc))
