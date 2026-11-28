@@ -796,6 +796,17 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
     for (int s = 0; s < 3; s++) {
         if (dsizes[s] == 0)
             continue;
+        // Bound this segment's decoded size against its slot in buf, so a malformed
+        // NSO header (or an override NSO) cannot write past the allocated image.
+        const u64 slot_end = (s == 0) ? (u64)rm
+                            : (s == 1) ? (u64)dm
+                            : (u64)dm + data_seg_sz;
+        if ((u64)moffs[s] + dsizes[s] > slot_end) {
+            if (has_ov)
+                serviceClose(&ov_file.s);
+            free(buf);
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
         u8* dst = buf + 0x1000 + moffs[s];
         if (flags & (1u << s)) {
             u8* tmp = (u8*)malloc(csizes[s]);
