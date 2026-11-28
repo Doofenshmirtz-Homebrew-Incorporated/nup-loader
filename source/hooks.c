@@ -406,9 +406,17 @@ static void hook_AssertFail(const char* expr, const char* file, int line, const 
 
 static void hook_LibcppVerboseAbort(const char* fmt, ...) {
     const u64 caller = (u64)(uintptr_t)__builtin_return_address(0);
-    nupLogf("!!! __libcpp_verbose_abort: fmt='%s'\n", fmt ? fmt : "?");
+    char msg[256] = "?";
+    if (fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(msg, sizeof(msg), fmt, ap);
+        va_end(ap);
+    }
+    nupLogf("!!! __libcpp_verbose_abort: %s\n", msg);
     nupLogBacktrace("__libcpp_verbose_abort", caller, 0, 0);
-    if (real_LibcppVerboseAbort) real_LibcppVerboseAbort(fmt);
+    // The original varargs can't be forwarded, so hand over the formatted text.
+    if (real_LibcppVerboseAbort) real_LibcppVerboseAbort("%s", msg);
 }
 
 static void hook_ThrowSystemError(int ev, const char* what) {
