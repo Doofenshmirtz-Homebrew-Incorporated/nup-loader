@@ -1549,11 +1549,28 @@ static u64 rtld_auto_lookup(const char* name) {
     return elfFindSymbol(g_active_set, name);
 }
 
+// The module object is handed to the SDK/oss runtime, which keeps its GOT pointer. DT_PLTGOT
+// comes straight from the untrusted dynamic section and was the only module-object pointer
+// copied without a bound: refuse a GOT that leaves the writable data image, so the runtime
+// is never given a writable table outside the module.
+static void** modobj_got(const LoadedModule* mod) {
+    if (!mod->pltgot_off)
+        return NULL;
+    if (mod->pltgot_off < mod->data_mem_off || mod->pltgot_off > mod->total_size ||
+        mod->total_size - mod->pltgot_off < sizeof(void*)) {
+        nupLogf("  WARN DT_PLTGOT +0x%llx out of data image in %s\n",
+                (unsigned long long)mod->pltgot_off, mod->name);
+        return NULL;
+    }
+    return (void**)(uintptr_t)(mod->nso_base + mod->pltgot_off);
+}
+
 static void init_module_object(const LoadedModule* mod) {
     if (!mod->module_object_off || mod->module_object_off < mod->data_mem_off)
         return;
     const u8* base = (const u8*)(uintptr_t)mod->nso_base;
     const u32 first_word = *(const u32*)base;
+    void** const got = modobj_got(mod);
     if (first_word == 1 && mod->module_object_off + sizeof(NupModObj20) <= mod->total_size) {
         NupModObj20* o = (NupModObj20*)(uintptr_t)(mod->nso_base + mod->module_object_off);
         memset(o, 0, sizeof(*o));
@@ -1585,7 +1602,7 @@ static void init_module_object(const LoadedModule* mod) {
         o->dynstr = (char*)mod->strtab;
         o->dynstr_size = mod->strsz;
         o->dynsym = (void*)mod->symtab;
-        o->got = mod->pltgot_off ? (void**)(uintptr_t)(mod->nso_base + mod->pltgot_off) : NULL;
+        o->got = got;
         o->prev = g_auto_load_list.prev;
         o->next = (NupModObj*)&g_auto_load_list;
         g_auto_load_list.prev->next = (NupModObj*)o;
@@ -1613,7 +1630,7 @@ static void init_module_object(const LoadedModule* mod) {
         o->dynstr = (char*)mod->strtab;
         o->dynstr_size = mod->strsz;
         o->dynsym = (void*)mod->symtab;
-        o->got = mod->pltgot_off ? (void**)(uintptr_t)(mod->nso_base + mod->pltgot_off) : NULL;
+        o->got = got;
         o->prev = g_auto_load_list.prev;
         o->next = (NupModObj*)&g_auto_load_list;
         g_auto_load_list.prev->next = o;
