@@ -202,6 +202,19 @@ static bool nso_before(const NupFileInfo* a, const NupFileInfo* b) {
     return strcmp(a->name, b->name) < 0;
 }
 
+// DT_INIT / DT_FINI are code pointers: the loader calls DT_INIT directly from
+// elfRunInitArrays and hands both to the SDK runtime through the module object.
+// Their dynamic value is an offset from nso_base, so only accept 4-aligned code
+// inside the module's executable text segment. Otherwise a malformed NSO could
+// make the loader branch to a wrapped or out-of-image address.
+static bool dt_target_off_ok(const LoadedModule* mod, u64 off) {
+    if (!off || (off & 3u) != 0)
+        return false;
+    if (!mod->rodata_off || mod->rodata_off > mod->total_size)
+        return false;
+    return off < mod->rodata_off;
+}
+
 static bool parse_mod0(LoadedModule* mod) {
     const u8* base = (const u8*)(uintptr_t)mod->nso_base;
     u32 mod_off = 0;
@@ -247,8 +260,12 @@ static bool parse_mod0(LoadedModule* mod) {
         case DT_RELRSZ:       mod->relrsz = dyn[i].d_val; break;
         case DT_JMPREL:       mod->jmprel = base + dyn[i].d_val; break;
         case DT_PLTRELSZ:     mod->pltrelsz = dyn[i].d_val; break;
-        case DT_INIT:         mod->init_fn = mod->nso_base + dyn[i].d_val; break;
-        case DT_FINI:         mod->fini_fn = mod->nso_base + dyn[i].d_val; break;
+        case DT_INIT:
+            mod->init_fn = dt_target_off_ok(mod, dyn[i].d_val) ? mod->nso_base + dyn[i].d_val : 0;
+            break;
+        case DT_FINI:
+            mod->fini_fn = dt_target_off_ok(mod, dyn[i].d_val) ? mod->nso_base + dyn[i].d_val : 0;
+            break;
         case DT_INIT_ARRAY:   mod->init_array = (const u64*)(base + dyn[i].d_val); break;
         case DT_INIT_ARRAYSZ: mod->init_arraysz = dyn[i].d_val; break;
         default: break;
