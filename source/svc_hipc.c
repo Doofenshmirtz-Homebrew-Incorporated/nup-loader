@@ -1496,7 +1496,14 @@ static bool handle_ldr_ro_ipc(u64* regs, u8* m, const u8* req_buf) {
             R_SUCCEEDED(svcQueryMemory(&mi, &pi, nro_src)) &&
             (mi.perm & (Perm_R | Perm_W)) == (Perm_R | Perm_W) &&
             nro_src + nro_sz <= mi.addr + mi.size) {
-            if (elfPatchNroSvcs((u8*)(uintptr_t)nro_src, nro_sz, "ro_dynamic") > 0)
+            const u32 patched = elfPatchNroSvcs((u8*)(uintptr_t)nro_src, nro_sz, "ro_dynamic");
+            if (patched == ELF_NRO_PATCH_FAILED) {
+                write_cmif_reply(m, req.is_domain, MAKERESULT(Module_Libnx, LibnxError_BadInput),
+                                 NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                regs[0] = 0;
+                return true;
+            }
+            if (patched > 0)
                 armDCacheFlush((void*)(uintptr_t)nro_src, (size_t)nro_sz);
         }
         // Restore IPC request buffer before forwarding to ldr:ro (elfPatchNroSvcs may have logged)
@@ -2216,6 +2223,24 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
             memcpy(m, req_buf, sizeof(req_buf));
             return 0;
         }
+        return 1;
+    }
+
+    case 0x23: { // svcSendAsyncRequestWithUserBuffer(out_event: w1, buf: x1, size: x2, handle: w3)
+        const Handle h = (Handle)regs[3];
+        if (is_vhandle(h)) {
+            regs[0] = 0xE401u; // KernelResult InvalidHandle
+            regs[1] = INVALID_HANDLE;
+            return 1;
+        }
+        nupSpinLock(&g_svc_lock);
+        const bool tracked = session_find_locked(h) != NULL;
+        nupSpinUnlock(&g_svc_lock);
+        if (!tracked)
+            return 0;
+        // Tracked sessions are filtered synchronously; an async request would skip that filter.
+        regs[0] = 0x4201u; // KernelResult NotImplemented
+        regs[1] = INVALID_HANDLE;
         return 1;
     }
 
