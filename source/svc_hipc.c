@@ -3,6 +3,7 @@
 #include "caps.h"
 #include "elf_loader.h"
 #include "log.h"
+#include "nup_romfs.h"
 #include "nupvfs_proto.h"
 #include "trace.h"
 #include "vfs_romfs.h"
@@ -497,8 +498,10 @@ static int cmp_mod_pack(const void* a, const void* b) {
     return strcmp((const char*)a, (const char*)b);
 }
 
+// With nup_base, the base layer is that .nup archive's RomFS and rom_root is not used.
 static void build_romfs_with_mods(VfsRomfs* dst, const char* rom_root,
-                                  const char* upd_overlay, int prog_idx) {
+                                  const char* upd_overlay, int prog_idx,
+                                  NupArchive* nup_base) {
     char pack_bufs[12][0x300];
     char mod1[0x300] = {}, mod2[0x300] = {};
     const char* overlays[NUPVFS_MAX_LAYERS];
@@ -581,6 +584,12 @@ static void build_romfs_with_mods(VfsRomfs* dst, const char* rom_root,
     }
     nupLogf("[mods] RomFS layer count=%u (base + %d overlay(s))\n",
             (unsigned)(ov_cnt + 1), ov_cnt);
+    if (nup_base) {
+        // nupvfs.nso is not asked: it builds from SD folders only, and its caps (vfs_romfs.c)
+        // are far below a game's RomFS. The mods above still go on top of the archive.
+        nupRomfsBuild(dst, g_sd, nup_base, overlays, ov_cnt);
+        return;
+    }
     if (mount_romfs_via_plugin(dst, rom_root, overlays, ov_cnt, prog_idx))
         return;
     vfsRomfsBuildLayered(dst, g_sd, rom_root, overlays, ov_cnt);
@@ -599,7 +608,13 @@ static VfsRomfs* get_active_romfs(void) {
             nupSpinUnlock(&g_svc_lock);
             build_romfs_with_mods(&g_active_romfs, rom_root,
                                   g_has_rom_overlay ? g_rom_overlay_root : NULL,
-                                  g_nup->raw_is_subprogram ? 1 : 0);
+                                  g_nup->raw_is_subprogram ? 1 : 0, NULL);
+            return g_active_romfs.ready ? &g_active_romfs : NULL;
+        } else if (g_nup && g_nup->is_nup && g_nup->has_romfs) {
+            // The archive's update layers are its own parts (nup_romfs.c), so there is no
+            // romfs_update overlay and no program subfolder.
+            nupSpinUnlock(&g_svc_lock);
+            build_romfs_with_mods(&g_active_romfs, NULL, NULL, 0, g_nup);
             return g_active_romfs.ready ? &g_active_romfs : NULL;
         }
     }
@@ -649,7 +664,7 @@ static VfsRomfs* get_program_romfs(u32 prog_idx) {
         if (sd_dir_exists(rom_root)) {
             build_romfs_with_mods(&g_prog_romfs[prog_idx], rom_root,
                                   NULL,
-                                  (int)prog_idx);
+                                  (int)prog_idx, NULL);
         }
         return g_prog_romfs[prog_idx].ready ? &g_prog_romfs[prog_idx] : get_active_romfs();
     }
@@ -1891,6 +1906,17 @@ static bool is_nand_blocked_fsp_cmd(u32 cmd) {
     }
 }
 
+// A .nup's RomFS is served as an IStorage only (nothing backs an IFileSystem over its TOC yet),
+// so these get 0x7D402. Logged once per command, so that a run shows which ones a title needs.
+static void note_nup_data_fs_miss(u32 cmd) {
+    static volatile u32 logged = 0;
+    const u32 bit = (cmd == 2u) ? 1u : (cmd == 9u) ? 2u : 4u;
+    if (__atomic_fetch_or(&logged, bit, __ATOMIC_RELAXED) & bit)
+        return;
+    nupLogf("[svc-fs] cmd %u (OpenDataFileSystem) on a .nup -> 0x7D402: not served, only its IStorage is (logged once)\n",
+            cmd);
+}
+
 static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m, const u8* req_buf,
                                bool with_user_buf, u64 ubuf_sz) {
     ParsedIpc req;
@@ -1962,6 +1988,8 @@ static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m,
             }
         }
         if (!rom_dir[0] || !sd_dir_exists(rom_dir)) {
+            if (g_nup && g_nup->is_nup)
+                note_nup_data_fs_miss(req.cmd);
             write_cmif_reply(m, dom, FS_RC_TARGET_NOT_FOUND, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             regs[0] = 0;
             return true;
@@ -2342,6 +2370,10 @@ u64 nupSvcHipcMaxHeapAddr(void) {
     for (int i = 0; i < g_dlc_count; i++)
         note_romfs_heap(&g_dlcs[i].romfs, &high);
     return high;
+}
+
+bool nupSvcHipcActiveRomfsReady(void) {
+    return g_active_romfs.ready;
 }
 
 void nupSvcHipcSetVfsPlugin(Handle vfs_session, u32 vfs_flags) {
