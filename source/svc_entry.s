@@ -112,12 +112,24 @@ nup_svc_entry:
     add  sp, sp, #304
     ret
 
+    // Passthrough table: entry n (8 bytes, at nup_svc_stubs + n*8) is `svc #n; ret`.
+    // Except 0x60-0x6d, the kernel debug SVCs: the console rule refuses any loader build
+    // that contains one (a debug-SVC build once panicked the test console), so those
+    // entries are `mov w0, #0x4201; ret` and never trap. 0x4201 = KernelError NotImplemented
+    // (MAKERESULT(1, 33)). They are unreachable: the blr above is the only way in, its id
+    // is the x16 saved at entry, and the only callers are the thunks elf_loader.c writes,
+    // which set it with `mov w16, #imm` for the 8 ids should_patch_svc() admits:
+    // 0x01 0x16 0x18 0x1F 0x21 0x22 0x29 0x2C.
     .balign 8
     .global nup_svc_stubs
 nup_svc_stubs:
     .set svc_idx, 0
     .rept 0xC0
+    .if (svc_idx >= 0x60) && (svc_idx <= 0x6d)
+    mov  w0, #0x4201
+    .else
     svc  svc_idx
+    .endif
     ret
     .set svc_idx, svc_idx + 1
     .endr

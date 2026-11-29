@@ -36,7 +36,7 @@ static bool lz4_decompress_block(const u8* src, u32 src_len, u8* dst, u32 dst_le
             u8 b;
             do { if (sp >= src_len) return false; b = src[sp++]; lit += b; } while (b == 255);
         }
-        if (sp + lit > src_len || dp + lit > dst_len) return false;
+        if ((u64)sp + lit > src_len || (u64)dp + lit > dst_len) return false;  // u64: never wraps
         memcpy(dst + dp, src + sp, lit);
         sp += lit; dp += lit;
         if (sp >= src_len) break;
@@ -54,6 +54,45 @@ static bool lz4_decompress_block(const u8* src, u32 src_len, u8* dst, u32 dst_le
         dp += mlen;
     }
     return dp == dst_len;
+}
+
+// The console rule: no kernel debug SVC (0x60-0x6d) may run from the loader's code. The embedded
+// romfs-subsdk.nso has none (its pass-through entries for them return 0x4201), but an SD override
+// at /kaihen/bin/romfs-subsdk.nso replaces it, so check the override: true when its .text unpacks
+// and holds no svc #0x60-#0x6d.
+static bool nso_text_has_no_debug_svc(const u8* nso, u64 sz) {
+    if (!nso || sz < 0x100 || memcmp(nso, "NSO0", 4) != 0)
+        return false;
+    u32 flags = 0, tf = 0, ts = 0, tc = 0;
+    memcpy(&flags, nso + 0x0c, 4);
+    memcpy(&tf, nso + 0x10, 4);
+    memcpy(&ts, nso + 0x18, 4);
+    memcpy(&tc, nso + 0x60, 4);
+    if (ts == 0 || ts > 0x4000000u)
+        return false;
+    u8* text = (u8*)malloc(ts);
+    if (!text)
+        return false;
+    bool ok;
+    if (flags & 1u) {
+        ok = (u64)tf + tc <= sz &&
+             ((flags & 0x80u) ? zbicDecompress(text, ts, nso + tf, tc)
+                              : lz4_decompress_block(nso + tf, tc, text, ts));
+    } else {
+        ok = (u64)tf + ts <= sz;
+        if (ok)
+            memcpy(text, nso + tf, ts);
+    }
+    for (u32 off = 0; ok && off + 4 <= ts; off += 4) {
+        u32 w = 0;
+        memcpy(&w, text + off, 4);
+        // The kernel may take the SVC id from the immediate's low byte, so svc #0x160 counts as 0x60.
+        const u32 id = ((w >> 5) & 0xFFFFu) & 0xFFu;
+        if ((w & 0xFFE0001Fu) == 0xD4000001u && id >= 0x60u && id <= 0x6Du)
+            ok = false;
+    }
+    free(text);
+    return ok;
 }
 
 // Decompresses an NSO (LZ4 or ZBIC) and appends:
@@ -207,8 +246,16 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
         t[2]  = 0xF940021Eu | ((page_off / 8u) << 10);                      // ldr x30, [x16, #page_off]
         t[3]  = 0xB500009Eu;                                                // cbnz x30, +16 (to t[7])
         t[4]  = 0xA8C17BF0u;                                                // ldp x16, x30, [sp], #16
+<<<<<<< HEAD
         t[5]  = 0xD4000001u | (imm << 5);                                   // svc #imm (pre-ctor fallback)
         t[6]  = 0x14000000u | (u32)((u64)b_ret_fallback & 0x3FFFFFFull);    // b site+4
+=======
+        // svc #imm (pre-ctor fallback). Never a kernel debug SVC (the console rule): when imm's low byte,
+        // which the kernel may take as the id, is 0x60-0x6d it is `mov w0, #0x4201` (KernelError
+        // NotImplemented), as in romfs-subsdk's pass-through table.
+        t[5]  = ((imm & 0xFFu) >= 0x60u && (imm & 0xFFu) <= 0x6Du) ? 0x52884020u : (0xD4000001u | (imm << 5));
+        t[6]  = 0x14000000u | (u32)((((s64)(off + 4u) - (s64)(here + 24u)) / 4) & 0x3FFFFFFu); // b site+4
+>>>>>>> Keep kernel debug SVCs out of the loader
         t[7]  = 0x52800010u | (imm << 5);                                   // mov w16, #imm
         t[8]  = 0xD63F03C0u;                                                // blr x30
         t[9]  = 0xA8C17BF0u;                                                // ldp x16, x30, [sp], #16
@@ -425,6 +472,12 @@ Result nupArmNativeLoaderBoot(FsFileSystem* sd, const NupEntry* entry,
         subsdk_buf = (u8*)(uintptr_t)g_embedded_romfs_subsdk_nso;
         subsdk_sz = sizeof(g_embedded_romfs_subsdk_nso);
         subsdk_owned = false;
+    } else if (!nso_text_has_no_debug_svc(subsdk_buf, subsdk_sz)) {
+        free(npdm_buf);
+        free(subsdk_buf);
+        snprintf(out_msg, out_msg_sz, "/kaihen/bin/romfs-subsdk.nso has kernel debug SVCs (0x60-0x6d) or "
+                 "isn't a readable NSO: remove it to use the built-in one");
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
 
     // 2. Discover ExeFS files in the RAW game folder
