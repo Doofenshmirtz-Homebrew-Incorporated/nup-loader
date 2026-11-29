@@ -44,6 +44,7 @@ typedef struct {
     Handle handle;
     TrackedSessionKind kind;
     bool is_domain;
+    u32 domain_root;
 } TrackedSession;
 
 typedef enum {
@@ -292,6 +293,7 @@ static void session_register(Handle h, TrackedSessionKind kind) {
         if (g_sessions[i].handle == h) {
             g_sessions[i].kind = kind;
             g_sessions[i].is_domain = false;
+            g_sessions[i].domain_root = 0;
             nupSpinUnlock(&g_svc_lock);
             return;
         }
@@ -302,6 +304,7 @@ static void session_register(Handle h, TrackedSessionKind kind) {
         g_sessions[empty].handle = h;
         g_sessions[empty].kind = kind;
         g_sessions[empty].is_domain = false;
+        g_sessions[empty].domain_root = 0;
     }
     nupSpinUnlock(&g_svc_lock);
 }
@@ -323,6 +326,7 @@ static void session_forget(Handle h) {
             g_sessions[i].handle = 0;
             g_sessions[i].kind = SESS_NONE;
             g_sessions[i].is_domain = false;
+            g_sessions[i].domain_root = 0;
             break;
         }
     }
@@ -823,6 +827,32 @@ static bool extract_reply_info(const u8* m, bool is_tipc, u32* out_result, Handl
     return false;
 }
 
+// Checks a non-domain CMIF reply for a successful SFCO header inside the declared data
+// section, and reads its first raw u32 into *out (0 if absent), e.g. the object ID
+// returned by ConvertCurrentObjectToDomain.
+static bool extract_reply_u32(const u8* m, u32* out) {
+    *out = 0;
+    const u32 w0 = rd32(m + 0);
+    const u32 w1 = rd32(m + 4);
+    if ((w0 >> 16) != 0u)
+        return false; // no buffer descriptors expected here
+    u32 off = 8;
+    if ((w1 >> 31) & 1u) {
+        const u32 sp = rd32(m + off);
+        off += 4;
+        if (sp & 1u) off += 8;
+        off += 4u * (((sp >> 1) & 0xFu) + ((sp >> 5) & 0xFu));
+    }
+    const u32 data_end = off + (w1 & 0x3FFu) * 4u;
+    const u32 aligned = (off + 15u) & ~15u;
+    if (aligned + 16u > data_end || aligned + 16u > 0x100 ||
+        rd32(m + aligned) != 0x4F434653u || rd32(m + aligned + 8) != 0)
+        return false;
+    if (aligned + 20u <= data_end && aligned + 20u <= 0x100)
+        *out = rd32(m + aligned + 16);
+    return true;
+}
+
 static bool read_ipc_path(const ParsedIpc* req, u32 idx, char* out, size_t out_sz) {
     out[0] = '\0';
     if (idx < req->num_x && req->x_bufs[idx].addr && req->x_bufs[idx].size > 0) {
@@ -1320,6 +1350,7 @@ static bool forward_control_track(u64* regs, Handle h, u8* m, const ParsedIpc* r
     TrackedSession* ps = session_find_locked(h);
     const TrackedSessionKind kind = ps ? ps->kind : SESS_NONE;
     const bool parent_dom = ps ? ps->is_domain : false;
+    const u32 parent_root = ps ? ps->domain_root : 0;
     nupSpinUnlock(&g_svc_lock);
     if (kind == SESS_NONE)
         return false;
@@ -1331,9 +1362,15 @@ static bool forward_control_track(u64* regs, Handle h, u8* m, const ParsedIpc* r
         return true;
 
     if (req->cmd == 0u) {
+        u32 root = 0;
+        if (!extract_reply_u32(m, &root))
+            return true;
         nupSpinLock(&g_svc_lock);
         TrackedSession* s2 = session_find_locked(h);
-        if (s2) s2->is_domain = true;
+        if (s2) {
+            s2->is_domain = true;
+            s2->domain_root = root;
+        }
         nupSpinUnlock(&g_svc_lock);
         log_preserving(m, "[svc-ipc] %s h=0x%x -> domain\n", session_kind_name(kind), h);
         return true;
@@ -1346,7 +1383,10 @@ static bool forward_control_track(u64* regs, Handle h, u8* m, const ParsedIpc* r
         session_register(nh, kind);
         nupSpinLock(&g_svc_lock);
         TrackedSession* ns = session_find_locked(nh);
-        if (ns) ns->is_domain = parent_dom;
+        if (ns) {
+            ns->is_domain = parent_dom;
+            ns->domain_root = parent_root;
+        }
         nupSpinUnlock(&g_svc_lock);
         log_preserving(m, "[svc-ipc] %s clone h=0x%x -> 0x%x (dom=%d) tracked\n",
                        session_kind_name(kind), h, nh, parent_dom ? 1 : 0);
@@ -1637,6 +1677,11 @@ static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m,
     }
 
     if (req.is_domain && req.domain_cmd != 1u)
+        return false;
+
+    // Only the domain root object is the IFileSystemProxy. Requests to other real
+    // objects (IFileSystem, IFile, ...) reuse the same command IDs and must pass through.
+    if (req.is_domain && sess->is_domain && sess->domain_root && req.domain_obj != sess->domain_root)
         return false;
 
     const bool dom = req.is_domain;
