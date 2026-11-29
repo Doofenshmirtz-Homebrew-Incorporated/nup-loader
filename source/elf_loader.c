@@ -340,6 +340,12 @@ static bool patch_nso_svcs(u8* buf, u32 text_sz, u32 ro_off, const char* name) {
                 text_sz, ro_off);
         return false;
     }
+    // The first thunk's `ldr x30, literal` is the farthest from the literal and its
+    // imm19 only reaches below +1 MiB; past that the offset would spill into other bits.
+    if (lit - (thunk_base + 8ull) >= 0x100000ull) {
+        nupLogf("[svc-patch] %s: %u SVC(s) too many for the thunk literal range\n", name, count);
+        return false;
+    }
 
     u32 idx = 0;
     char sites_log[256] = {};
@@ -356,7 +362,9 @@ static bool patch_nso_svcs(u8* buf, u32 text_sz, u32 ro_off, const char* name) {
         const u64 site = shift + off;
         const u64 here = thunk_base + (u64)idx++ * 24ull;
         const s64 dist = (s64)here - (s64)site;
-        if (dist >= 0x8000000ll || dist < -0x8000000ll) {
+        const s64 back = (s64)(site + 4) - (s64)(here + 20);
+        if (dist >= 0x8000000ll || dist < -0x8000000ll ||
+            back >= 0x8000000ll || back < -0x8000000ll) {
             nupLogf("[svc-patch] %s: SVC #0x%x at +0x%x out of branch range\n", name, imm, off);
             return false;
         }
@@ -367,7 +375,7 @@ static bool patch_nso_svcs(u8* buf, u32 text_sz, u32 ro_off, const char* name) {
         t[2] = 0x5800001Eu | (u32)((((s64)lit - (s64)(here + 8)) / 4) << 5);       // ldr x30, literal
         t[3] = 0xD63F03C0u;                                                        // blr x30
         t[4] = 0xA8C17BF0u;                                                        // ldp x16, x30, [sp], #16
-        t[5] = 0x14000000u | (u32)((((s64)(site + 4) - (s64)(here + 20)) / 4) & 0x3FFFFFFu); // b site+4
+        t[5] = 0x14000000u | (u32)((back / 4) & 0x3FFFFFFu);                         // b site+4
         memcpy(buf + here, t, sizeof(t));
 
         const u32 b_insn = 0x14000000u | (u32)((dist / 4) & 0x3FFFFFFu);
