@@ -1544,6 +1544,30 @@ static void* g_manual_lookup = NULL;
 static u8 g_ro_debug_flag = 0;
 static const ModuleSet* g_active_set = NULL;
 
+// DT_RELACOUNT is a raw dynamic-section value handed to the SDK runtime as rela_count,
+// which walks that many RELA entries starting at the DT_RELA pointer. Clamp it to both
+// the declared DT_RELASZ and the bytes actually present in the module image so a bogus
+// count can never drive the runtime past the relocation table.
+static u64 modobj_rela_count(const LoadedModule* mod) {
+    const u64 entsz = sizeof(NupElf64_Rela);
+    if (!mod->rela || mod->relasz < entsz)
+        return 0;
+    const u64 table = (u64)(uintptr_t)mod->rela;
+    if (table < mod->nso_base || table - mod->nso_base > mod->total_size)
+        return 0;
+    const u64 avail = (mod->total_size - (table - mod->nso_base)) / entsz;
+    const u64 declared = mod->relasz / entsz;
+    u64 count = mod->relacount;
+    if (count > declared)
+        count = declared;
+    if (count > avail)
+        count = avail;
+    if (count != mod->relacount)
+        nupLogf("  WARN DT_RELACOUNT %llu beyond the .rela table in %s\n",
+                (unsigned long long)mod->relacount, mod->name);
+    return count;
+}
+
 static u64 rtld_auto_lookup(const char* name) {
     if (!g_active_set || !name) return 0;
     return elfFindSymbol(g_active_set, name);
@@ -1561,7 +1585,7 @@ static void init_module_object(const LoadedModule* mod) {
         o->dynamic = (void*)(uintptr_t)(mod->nso_base + mod->dynamic_off);
         o->rela = (void*)mod->rela;
         o->rela_dyn_size = mod->relasz;
-        o->rela_count = mod->relacount;
+        o->rela_count = modobj_rela_count(mod);
         o->rela_plt = (void*)mod->jmprel;
         o->rela_plt_size = mod->pltrelsz;
         o->dt_init = (void (*)(void))(uintptr_t)mod->init_fn;
@@ -1598,7 +1622,7 @@ static void init_module_object(const LoadedModule* mod) {
         o->is_rela = 1;
         o->rela_or_rel = (void*)mod->rela;
         o->rela_dyn_size = mod->relasz;
-        o->rela_count = mod->relacount;
+        o->rela_count = modobj_rela_count(mod);
         o->rela_or_rel_plt = (void*)mod->jmprel;
         o->rela_or_rel_plt_size = mod->pltrelsz;
         o->dt_init = (void (*)(void))(uintptr_t)mod->init_fn;
