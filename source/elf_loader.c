@@ -202,6 +202,16 @@ static bool nso_before(const NupFileInfo* a, const NupFileInfo* b) {
     return strcmp(a->name, b->name) < 0;
 }
 
+// [off, off + size) lies inside the module image, without wrapping.
+static bool mod_range_ok(const LoadedModule* mod, u64 off, u64 size) {
+    return off <= mod->total_size && size <= mod->total_size - off;
+}
+
+// off is a 4-byte aligned instruction offset inside .text, which ends at rodata_off.
+static bool mod_text_off_ok(const LoadedModule* mod, u64 off) {
+    return (off & 3u) == 0 && off < mod->rodata_off && off < mod->total_size;
+}
+
 static bool parse_mod0(LoadedModule* mod) {
     const u8* base = (const u8*)(uintptr_t)mod->nso_base;
     u32 mod_off = 0;
@@ -225,7 +235,9 @@ static bool parse_mod0(LoadedModule* mod) {
                              ? (u64)mod_obj64 : 0;
     const NupElf64_Dyn* dyn = (const NupElf64_Dyn*)(base + mod->dynamic_off);
 
-    const u32* hash = NULL;
+    bool has_hash = false, has_rela = false, has_jmprel = false, has_relr = false;
+    bool has_init = false, has_fini = false, has_init_array = false;
+    u64 rela_off = 0, jmprel_off = 0, relr_off = 0, init_off = 0, fini_off = 0, init_array_off = 0;
     u64 symtab_off = 0, strtab_off = 0;
     for (u32 i = 0; i < 128; i++) {
         // Bound each dynamic entry read against the image size before dereferencing dyn[i].
@@ -237,35 +249,101 @@ static bool parse_mod0(LoadedModule* mod) {
         case DT_STRTAB:       strtab_off = dyn[i].d_val; break;
         case DT_SYMTAB:       symtab_off = dyn[i].d_val; break;
         case DT_STRSZ:        mod->strsz = dyn[i].d_val; break;
-        case DT_HASH:         hash = (const u32*)(base + dyn[i].d_val); mod->sysv_hash_off = dyn[i].d_val; break;
+        case DT_HASH:         has_hash = true; mod->sysv_hash_off = dyn[i].d_val; break;
         case DT_GNU_HASH:     mod->gnu_hash_off = dyn[i].d_val; break;
         case DT_PLTGOT:       mod->pltgot_off = dyn[i].d_val; break;
         case DT_RELACOUNT:    mod->relacount = dyn[i].d_val; break;
-        case DT_RELA:         mod->rela = base + dyn[i].d_val; break;
+        case DT_RELA:         has_rela = true; rela_off = dyn[i].d_val; break;
         case DT_RELASZ:       mod->relasz = dyn[i].d_val; break;
-        case DT_RELR:         mod->relr = (const u64*)(base + dyn[i].d_val); break;
+        case DT_RELR:         has_relr = true; relr_off = dyn[i].d_val; break;
         case DT_RELRSZ:       mod->relrsz = dyn[i].d_val; break;
-        case DT_JMPREL:       mod->jmprel = base + dyn[i].d_val; break;
+        case DT_JMPREL:       has_jmprel = true; jmprel_off = dyn[i].d_val; break;
         case DT_PLTRELSZ:     mod->pltrelsz = dyn[i].d_val; break;
-        case DT_INIT:         mod->init_fn = mod->nso_base + dyn[i].d_val; break;
-        case DT_FINI:         mod->fini_fn = mod->nso_base + dyn[i].d_val; break;
-        case DT_INIT_ARRAY:   mod->init_array = (const u64*)(base + dyn[i].d_val); break;
+        case DT_INIT:         has_init = true; init_off = dyn[i].d_val; break;
+        case DT_FINI:         has_fini = true; fini_off = dyn[i].d_val; break;
+        case DT_INIT_ARRAY:   has_init_array = true; init_array_off = dyn[i].d_val; break;
         case DT_INIT_ARRAYSZ: mod->init_arraysz = dyn[i].d_val; break;
         default: break;
         }
     }
     if (!strtab_off || !symtab_off)
         return false;
+    // Every table named by the dynamic section must lie inside the image, and DT_INIT /
+    // DT_FINI must point into .text: these are read, written or called later on.
+    if (!mod_range_ok(mod, strtab_off, mod->strsz) ||
+        (mod->strsz && base[strtab_off + mod->strsz - 1] != 0) ||
+        (symtab_off & 7u) != 0 ||
+        (has_rela && ((rela_off & 7u) != 0 || !mod_range_ok(mod, rela_off, mod->relasz))) ||
+        (has_jmprel && ((jmprel_off & 7u) != 0 || !mod_range_ok(mod, jmprel_off, mod->pltrelsz))) ||
+        (has_relr && ((relr_off & 7u) != 0 || !mod_range_ok(mod, relr_off, mod->relrsz))) ||
+        (has_init_array && ((init_array_off & 7u) != 0 ||
+                            !mod_range_ok(mod, init_array_off, mod->init_arraysz))) ||
+        (has_init && !mod_text_off_ok(mod, init_off)) ||
+        (has_fini && !mod_text_off_ok(mod, fini_off)))
+        return false;
     mod->strtab = (const char*)(base + strtab_off);
-    mod->symtab = base + symtab_off;
-    if (hash) {
-        // Bound the two-word SysV hash header before reading hash[1] (nbucket);
-        // offsets are relative to base, so compare against total_size directly.
-        // Compare in reverse order to avoid wrapping when sysv_hash_off is huge.
-        if (mod->total_size >= 2 * sizeof(u32) && mod->sysv_hash_off <= mod->total_size - 2 * sizeof(u32))
-            mod->sym_count = hash[1];
-    } else if (strtab_off > symtab_off) {
+    if (has_rela)       mod->rela = base + rela_off;
+    if (has_jmprel)     mod->jmprel = base + jmprel_off;
+    if (has_relr)       mod->relr = (const u64*)(base + relr_off);
+    if (has_init_array) mod->init_array = (const u64*)(base + init_array_off);
+    if (has_init)       mod->init_fn = mod->nso_base + init_off;
+    if (has_fini)       mod->fini_fn = mod->nso_base + fini_off;
+    // A hash table that does not fit in the image is dropped (lookups fall back to a
+    // linear symtab scan) instead of being walked or handed to rtld.
+    if (has_hash) {
+        // SysV hash: nbucket, nchain, then nbucket + nchain words.
+        bool hash_ok = (mod->sysv_hash_off & 3u) == 0 && mod_range_ok(mod, mod->sysv_hash_off, 2 * sizeof(u32));
+        if (hash_ok) {
+            const u32* hash = (const u32*)(base + mod->sysv_hash_off);
+            hash_ok = mod_range_ok(mod, mod->sysv_hash_off, (2 + (u64)hash[0] + (u64)hash[1]) * sizeof(u32));
+            if (hash_ok)
+                mod->sym_count = hash[1];
+        }
+        if (!hash_ok)
+            mod->sysv_hash_off = 0;
+    }
+    if (!mod->sysv_hash_off && strtab_off > symtab_off)
         mod->sym_count = (u32)((strtab_off - symtab_off) / sizeof(NupElf64_Sym));
+    if (!mod_range_ok(mod, symtab_off, (u64)mod->sym_count * sizeof(NupElf64_Sym)))
+        return false;
+    mod->symtab = base + symtab_off;
+    if (mod->gnu_hash_off) {
+        // GNU hash: 4-word header, bloom words, buckets, then the chain array. The chain
+        // array ends at the terminator of the chain that starts at the highest bucket
+        // index; walk it inside the image, since rtld walks it too.
+        bool gnu_ok = (mod->gnu_hash_off & 7u) == 0 && mod_range_ok(mod, mod->gnu_hash_off, 4 * sizeof(u32));
+        if (gnu_ok) {
+            const u32* gh = (const u32*)(base + mod->gnu_hash_off);
+            const u32 nbuckets = gh[0], symoffset = gh[1];
+            const u64 buckets_off = mod->gnu_hash_off + 4 * sizeof(u32) + (u64)gh[2] * sizeof(u64);
+            gnu_ok = nbuckets != 0 && gh[2] != 0 && (gh[2] & (gh[2] - 1)) == 0 && gh[3] < 32 &&
+                     mod_range_ok(mod, buckets_off, (u64)nbuckets * sizeof(u32));
+            u32 max_idx = 0;
+            for (u32 b = 0; gnu_ok && b < nbuckets; b++) {
+                const u32 idx = ((const u32*)(base + buckets_off))[b];
+                if (idx != 0 && idx < symoffset)
+                    gnu_ok = false;
+                else if (idx > max_idx)
+                    max_idx = idx;
+            }
+            if (gnu_ok && max_idx != 0) {
+                const u64 chains_off = buckets_off + (u64)nbuckets * sizeof(u32);
+                u64 n = (u64)(max_idx - symoffset);
+                for (;;) {
+                    if (!mod_range_ok(mod, chains_off + n * sizeof(u32), sizeof(u32))) {
+                        gnu_ok = false;
+                        break;
+                    }
+                    if (((const u32*)(base + chains_off))[n] & 1u)
+                        break;
+                    n++;
+                }
+                if (gnu_ok)
+                    gnu_ok = mod_range_ok(mod, symtab_off, ((u64)symoffset + n + 1) * sizeof(NupElf64_Sym));
+            }
+        }
+        if (!gnu_ok)
+            mod->gnu_hash_off = 0;
     }
     return true;
 }
@@ -1032,7 +1110,11 @@ static u64 lookup_in_module(const LoadedModule* mod, const char* name, bool* out
             u32 idx = buckets[hv % nbuckets];
             if (idx < symoffset)
                 return 0;
+            const u64 chains_off = mod->gnu_hash_off + 4 * sizeof(u32) +
+                                   (u64)bloom_size * sizeof(u64) + (u64)nbuckets * sizeof(u32);
             for (; idx < mod->sym_count; idx++) {
+                if (!mod_range_ok(mod, chains_off + (u64)(idx - symoffset) * sizeof(u32), sizeof(u32)))
+                    break;
                 const u32 ch = chains[idx - symoffset];
                 if (((ch ^ hv) & ~1u) == 0) {
                     if (syms[idx].st_shndx != 0 && syms[idx].st_value != 0 &&
