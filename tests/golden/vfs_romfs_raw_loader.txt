@@ -1,0 +1,230 @@
+# vfs_romfs RAW golden, flavor=loader, 20 cases
+case deep
+  api=layered base=/deep/romfs overlays=0
+  ret=1 ready=1 size=0x12d0
+  file_data_off=0xb80 total_size=0x12d0 spans=40 span_cap=40 path_used=3325 path_cap=4096 remote_slot=0
+  meta   d0e80b950edbc1e14f44cefee03089e1c603156dda91217b3ee9c204fc7062fd 2944
+  spans  a44fba3fb9b8f1e5133c6254f3936edc65a8a8ac4506c8060d2e18bbae152775 960
+  paths  4a4492f4122b5b056de9adbdffaa66dd08bd49e4f1cf84d3a04d4f8c0531c1a1 3325
+  span_tags=0x0
+  progress (1,0) (34,40)
+  log [romfs] virtual IStorage built for '/deep/romfs': dirs=39 files=40 meta=2944B total=4816B
+  check problems=0 dirs=34 files=40 bytes=1617 listing=0b7043d5d5300c70c89ba85ba515e9790f0a2719ccfa8698a18189b028315d8c
+  read sd_opens=33 sd_reads=33
+  model match
+case deep_mod
+  api=layered base=/deep/romfs overlays=1
+  ret=1 ready=1 size=0x1340
+  file_data_off=0xbb0 total_size=0x1340 spans=41 span_cap=41 path_used=3673 path_cap=4096 remote_slot=0
+  meta   adfd4232989a4f0eef114d0fa97bfe52f6d95893925a8837a25023f25f9e5fc4 2992
+  spans  ff54517abe5e41a9a8584712f1ceee33b1c2186304a34524e1085eb30d95220c 984
+  paths  41bc2ed88170fd4012cdafbe4e4c7bf7260d1188a882d5951479fb4a7ac2fb28 3673
+  span_tags=0x0
+  progress (1,0) (34,42)
+  log [romfs] overlay layer[0]: /deep_mod/romfs (replaced=1 added=2 deleted=1)
+  log [romfs] virtual IStorage built for '/deep/romfs': dirs=39 files=41 meta=2992B total=4928B
+  check problems=0 dirs=34 files=41 bytes=1665 listing=08bbdf2d4488e22957729a43a57083229c7ab1bd0481a2e1fba3a5290f201027
+  read sd_opens=34 sd_reads=34
+  model match
+case wide
+  api=layered base=/wide/romfs overlays=0
+  ret=1 ready=1 size=0x6c8cc0
+  file_data_off=0x24a040 total_size=0x6c8cc0 spans=50003 span_cap=50003 path_used=1350068 path_cap=2097152 remote_slot=0
+  meta   392197640dd288df0ca871aebc36a35903957902dc5f3c7b4aa2cd8b889cb505 2400320
+  spans  54b8ab76e48d134e560173463d9891bad513a6ab00fc6a4f500c1cd5d3d169ca 1200072
+  paths  635bd7e5208e03720efd2314d1f8e5c79c5eba8e4419534ba1734a774cdda6e2 1350068
+  span_tags=0x0
+  progress (1,0) (3,50003)
+  log [romfs] virtual IStorage built for '/wide/romfs': dirs=3 files=50003 meta=2400320B total=7113920B
+  check problems=0 dirs=3 files=50003 bytes=4679175 listing=a003b31081c3bf9731f53f9823bf4544818d106e2d8da127936e0815f870d53b
+  read sd_opens=3127 sd_reads=3127
+  model match
+case wide_mod
+  api=layered base=/wide/romfs overlays=1
+  ret=1 ready=1 size=0x679950
+  file_data_off=0x249fe0 total_size=0x679950 spans=50001 span_cap=50001 path_used=1358528 path_cap=2097152 remote_slot=0
+  meta   2ff07c9a930f6019091fbf175e97a698fdac828e8a8a2db445e7d40927072010 2400224
+  spans  328c25b4da5aa9b6a369fce7f6cc41dc621686c816c5b1546386add69c6735d4 1200024
+  paths  4ebc77248d47d7824bc0360e8d934d6c56d08f2ad041144be7adbd4deaf47f5a 1358528
+  span_tags=0x0
+  progress (1,0) (3,50005)
+  log [romfs] overlay layer[0]: /wide_mod/romfs (replaced=271 added=2 deleted=4)
+  log [romfs] virtual IStorage built for '/wide/romfs': dirs=3 files=50001 meta=2400224B total=6789456B
+  check problems=0 dirs=3 files=50001 bytes=4355257 listing=2565ef8da1946c4b2f70e74bae5ab580bf6a1395bbab7e034557d1339eaa6ebc
+  read sd_opens=3138 sd_reads=3138
+  model match
+case misc
+  api=layered base=/misc/romfs overlays=0
+  ret=1 ready=1 size=0x413b00
+  file_data_off=0x730 total_size=0x413b00 spans=28 span_cap=28 path_used=921 path_cap=4096 remote_slot=0
+  meta   ccfc6bca4efc08368bb6fc60fb2e0dbd257b7b67f2ab972f7a05d5fbcea2cbb0 1840
+  spans  3e340538ad0aa3c7aaf061c4bfb80e272682383fac89ce7e13f58990849255af 672
+  paths  76e7ff84b7dabc69cb8bcfa958bd27afb06e765d5f956644725c1429aefd9426 921
+  span_tags=0x0
+  progress (1,0) (7,28)
+  log [romfs] virtual IStorage built for '/misc/romfs': dirs=9 files=28 meta=1840B total=4274944B
+  check problems=0 dirs=7 files=28 bytes=4272923 listing=a2dbbea046b8408b37a32b3fd1149e873f84bee45536232384c76a8b04e7d8ec
+  read sd_opens=25 sd_reads=45
+  model match
+case misc_ab
+  api=layered base=/misc/romfs overlays=2
+  ret=1 ready=1 size=0x413c90
+  file_data_off=0x870 total_size=0x413c90 spans=31 span_cap=31 path_used=1272 path_cap=4096 remote_slot=0
+  meta   9b90cc3176c0b724d4b48700f3d2b17e447e68de2b2758784fbdcc7809d9d41e 2160
+  spans  2a4bd77dc41e23f838b0a693f662f8d7f08f79bb3e78bb4799b35663f704a9d1 744
+  paths  873546ba9752287d457a212fb04de0baaae8a04dafe2d59a82a73d11ac260292 1272
+  span_tags=0x0
+  progress (1,0) (12,36)
+  log [romfs] overlay layer[0]: /misc_a/romfs (replaced=4 added=6 deleted=2)
+  log [romfs] overlay layer[1]: /misc_b/romfs (replaced=1 added=2 deleted=3)
+  log [romfs] virtual IStorage built for '/misc/romfs': dirs=15 files=31 meta=2160B total=4275344B
+  check problems=0 dirs=12 files=31 bytes=4272959 listing=1499281546a6a373752463074bceec8d161a0f0d38c4856b69344da7cfb455e7
+  read sd_opens=28 sd_reads=48
+  model match
+case misc_ba
+  api=layered base=/misc/romfs overlays=2
+  ret=1 ready=1 size=0x413ca0
+  file_data_off=0x8a0 total_size=0x413ca0 spans=32 span_cap=32 path_used=1272 path_cap=4096 remote_slot=0
+  meta   37bee85465b3ddd559f3dc9dc37dad16bc3f5ef9cab4bcbe3f91dbcbff6aa412 2208
+  spans  e0e4ccfc320a7e96d7d447401a48d17acf344693d541e433181ac1301a77102d 768
+  paths  c035d6e6924f167283d01c6e8fc995434a398b1cf81ac492c1693fd3b052a199 1272
+  span_tags=0x0
+  progress (1,0) (12,36)
+  log [romfs] overlay layer[0]: /misc_b/romfs (replaced=1 added=2 deleted=2)
+  log [romfs] overlay layer[1]: /misc_a/romfs (replaced=4 added=6 deleted=2)
+  log [romfs] virtual IStorage built for '/misc/romfs': dirs=15 files=32 meta=2208B total=4275360B
+  check problems=0 dirs=12 files=32 bytes=4272913 listing=d2c76cda3d276a0122ab9345ab7717fc34c4a8f02c9449b038f58092acb9bfa9
+  read sd_opens=29 sd_reads=49
+  model match
+case misc_skips
+  api=layered base=/misc/romfs overlays=5
+  ret=1 ready=1 size=0x413c60
+  file_data_off=0x840 total_size=0x413c60 spans=32 span_cap=32 path_used=1191 path_cap=4096 remote_slot=0
+  meta   6f29ada629a393717db9f7fb3841968d174a3e7b217a1cdac33cbbed5a17f3de 2112
+  spans  0271cfe53221b96b43497d546b812da11810601948dc1f3f269d4dd34a3b9b9f 768
+  paths  33d409a38a6bc2c14256346b184a839b92b4f8c2b9c323086a0180334275c79f 1191
+  span_tags=0x0
+  progress (1,0) (9,34)
+  log [romfs] overlay layer[4]: /misc_a/romfs (replaced=4 added=6 deleted=2)
+  log [romfs] virtual IStorage built for '/misc/romfs': dirs=11 files=32 meta=2112B total=4275296B
+  check problems=0 dirs=9 files=32 bytes=4272956 listing=488b316a6274407f02d6f625cc3ed388ccc209f01f00f7fd09a418b07a08fcff
+  read sd_opens=29 sd_reads=49
+  model match
+case empty
+  api=layered base=/empty/romfs overlays=0
+  ret=1 ready=1 size=0x80
+  file_data_off=0x80 total_size=0x80 spans=0 span_cap=0 path_used=0 path_cap=0 remote_slot=0
+  meta   3ab08df8b362d6eed890630286fff564625a16a6454ca3cb970f88e758ff435f 128
+  spans  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0
+  paths  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0
+  span_tags=0x0
+  progress (1,0) (1,0)
+  log [romfs] virtual IStorage built for '/empty/romfs': dirs=1 files=0 meta=128B total=128B
+  check problems=0 dirs=1 files=0 bytes=0 listing=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  read sd_opens=0 sd_reads=0
+  model match
+case empty_a
+  api=layered base=/empty/romfs overlays=1
+  ret=1 ready=1 size=0x3d0
+  file_data_off=0x310 total_size=0x3d0 spans=9 span_cap=9 path_used=270 path_cap=4096 remote_slot=0
+  meta   ef5209e97c36be0e0bcb227bdab2de1482096578d540320b96524e5609401349 784
+  spans  688cd522078c9cee3fff86f698d4a02b8299bd61205eab6891d24e28f150e4c2 216
+  paths  8bbfae0e0ec7f603a1cbd209bafa95a3ecc817086a774e60806867f6be724c1c 270
+  span_tags=0x0
+  progress (1,0) (8,10)
+  log [romfs] overlay layer[0]: /misc_a/romfs (replaced=0 added=10 deleted=1)
+  log [romfs] virtual IStorage built for '/empty/romfs': dirs=10 files=9 meta=784B total=976B
+  check problems=0 dirs=8 files=9 bytes=115 listing=1736bf0d2d38383d9a8261731a66f20620f90793bf0c3b70b029edc6fe38391b
+  read sd_opens=8 sd_reads=8
+  model match
+case onlydirs
+  api=layered base=/onlydirs/romfs overlays=0
+  ret=1 ready=1 size=0x100
+  file_data_off=0x100 total_size=0x100 spans=0 span_cap=0 path_used=0 path_cap=0 remote_slot=0
+  meta   227caf2d0eddf360eb48ff443b225bfbc3bd3772854a3cb5c25887e77e57b86b 256
+  spans  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0
+  paths  e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 0
+  span_tags=0x0
+  progress (1,0) (5,0)
+  log [romfs] virtual IStorage built for '/onlydirs/romfs': dirs=5 files=0 meta=256B total=256B
+  check problems=0 dirs=5 files=0 bytes=0 listing=45b36a74508ece14f14773897760629b947d14da5fa582e28b861a1e6a95ecb3
+  read sd_opens=0 sd_reads=0
+  model match
+case sd_root
+  api=layered base=/ overlays=0
+  ret=1 ready=1 size=0xaf2080
+  file_data_off=0x24f250 total_size=0xaf2080 spans=50369 span_cap=50369 path_used=1363310 path_cap=2097152 remote_slot=0
+  meta   0e518047ba80e3a0b98b80dc2b38d307fef6eed6e8d739f11d4ed6d7fcb1d1a2 2421328
+  spans  7c0717d59adca203ac88121a3d548cfac70cf649941d8510ccb1f8f2ad8d5bc2 1208856
+  paths  4a0b1fc89bd1f7d4952112cf40196e9f07c22e6d932fae59b0e88f17438ef6ca 1363310
+  span_tags=0x0
+  progress (1,0) (106,50369)
+  log [romfs] virtual IStorage built for '/': dirs=129 files=50369 meta=2421328B total=11477120B
+  check problems=0 dirs=106 files=50369 bytes=9018334 listing=7ed325328fa279aa2552a1c11a7536c0919be671acbc4d9c8046da62f52421a8
+  read sd_opens=3472 sd_reads=3492
+  model match
+case notadir
+  api=layered base=/notadir overlays=0
+  ret=0 ready=0 size=0x0
+  progress
+  model fails
+case missing
+  api=layered base=/missing overlays=0
+  ret=0 ready=0 size=0x0
+  progress
+  model fails
+case emptyroot
+  api=layered base= overlays=0
+  ret=0 ready=0 size=0x0
+  progress
+  model fails
+case nullroot
+  api=layered base=(null) overlays=0
+  ret=0 ready=0 size=0x0
+  progress
+  model fails
+case nullsd
+  api=layered-null-sd base=/misc/romfs overlays=0
+  ret=0 ready=0 size=0x0
+  progress
+  model fails
+case build1
+  api=build base=/misc/romfs overlays=1
+  ret=1 ready=1 size=0x413c60
+  file_data_off=0x840 total_size=0x413c60 spans=32 span_cap=32 path_used=1191 path_cap=4096 remote_slot=0
+  meta   6f29ada629a393717db9f7fb3841968d174a3e7b217a1cdac33cbbed5a17f3de 2112
+  spans  0271cfe53221b96b43497d546b812da11810601948dc1f3f269d4dd34a3b9b9f 768
+  paths  33d409a38a6bc2c14256346b184a839b92b4f8c2b9c323086a0180334275c79f 1191
+  span_tags=0x0
+  progress (1,0) (9,34)
+  log [romfs] overlay layer[0]: /misc_a/romfs (replaced=4 added=6 deleted=2)
+  log [romfs] virtual IStorage built for '/misc/romfs': dirs=11 files=32 meta=2112B total=4275296B
+  check problems=0 dirs=9 files=32 bytes=4272956 listing=488b316a6274407f02d6f625cc3ed388ccc209f01f00f7fd09a418b07a08fcff
+  read sd_opens=29 sd_reads=49
+  model match
+case build0
+  api=build base=/misc/romfs overlays=1
+  ret=1 ready=1 size=0x413b00
+  file_data_off=0x730 total_size=0x413b00 spans=28 span_cap=28 path_used=921 path_cap=4096 remote_slot=0
+  meta   ccfc6bca4efc08368bb6fc60fb2e0dbd257b7b67f2ab972f7a05d5fbcea2cbb0 1840
+  spans  3e340538ad0aa3c7aaf061c4bfb80e272682383fac89ce7e13f58990849255af 672
+  paths  76e7ff84b7dabc69cb8bcfa958bd27afb06e765d5f956644725c1429aefd9426 921
+  span_tags=0x0
+  progress (1,0) (7,28)
+  log [romfs] virtual IStorage built for '/misc/romfs': dirs=9 files=28 meta=1840B total=4274944B
+  check problems=0 dirs=7 files=28 bytes=4272923 listing=a2dbbea046b8408b37a32b3fd1149e873f84bee45536232384c76a8b04e7d8ec
+  read sd_opens=25 sd_reads=45
+  model match
+case buildnull
+  api=build base=/misc/romfs overlays=1
+  ret=1 ready=1 size=0x413b00
+  file_data_off=0x730 total_size=0x413b00 spans=28 span_cap=28 path_used=921 path_cap=4096 remote_slot=0
+  meta   ccfc6bca4efc08368bb6fc60fb2e0dbd257b7b67f2ab972f7a05d5fbcea2cbb0 1840
+  spans  3e340538ad0aa3c7aaf061c4bfb80e272682383fac89ce7e13f58990849255af 672
+  paths  76e7ff84b7dabc69cb8bcfa958bd27afb06e765d5f956644725c1429aefd9426 921
+  span_tags=0x0
+  progress (1,0) (7,28)
+  log [romfs] virtual IStorage built for '/misc/romfs': dirs=9 files=28 meta=1840B total=4274944B
+  check problems=0 dirs=7 files=28 bytes=4272923 listing=a2dbbea046b8408b37a32b3fd1149e873f84bee45536232384c76a8b04e7d8ec
+  read sd_opens=25 sd_reads=45
+  model match
