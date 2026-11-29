@@ -1889,6 +1889,20 @@ static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m,
         return true;
     }
 
+    // --- OpenSdCardFileSystem (cmd 18): keep the raw SD card out of reach ---
+    // Nothing virtualizes this command, so the passthrough below would forward
+    // it to the real FS and hand the guest a full read/write sdmc IFileSystem,
+    // outside every virtualized path. Refuse it before that happens.
+    if (req.cmd == 18u) {
+        nupLogf("[svc-fs] BLOCKED fsp-srv cmd 18 (OpenSdCardFileSystem)\n");
+        if (req.is_tipc)
+            write_tipc_reply(m, FS_RC_NAND_BLOCKED, INVALID_HANDLE);
+        else
+            write_cmif_reply(m, dom, FS_RC_NAND_BLOCKED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+        regs[0] = 0;
+        return true;
+    }
+
     // Unhandled fsp-srv command: log once per cmd id, then pass through to real FS.
     {
         static u8 seen[512];
