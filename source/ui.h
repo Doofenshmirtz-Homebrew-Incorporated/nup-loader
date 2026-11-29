@@ -13,6 +13,9 @@ typedef struct {
     char path[0x400];
     u64 title_id;
     u32 exefs_count;
+    // Zero means a RAW folder, so a `= {}` entry and a memset one stay RAW.
+    bool is_nup;        // path is a .nup archive
+    u32 npdm_sysres;    // .nup only: main.npdm's META system resource size (0 if not stored)
 } NupEntry;
 
 void nupUiScanAll(FsFileSystem* sd, NupEntry* entries, int* out_count,

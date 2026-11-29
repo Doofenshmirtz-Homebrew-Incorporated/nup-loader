@@ -403,6 +403,12 @@ Result nupArmNativeLoaderBoot(FsFileSystem* sd, const NupEntry* entry,
                               char* out_msg, size_t out_msg_sz) {
     if (!sd || !entry)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    // Everything below reads the game's files from its SD folder, and nupvfs.nso serves SD
+    // folders only; a .nup keeps them inside the archive. main.c boots a .nup in-process.
+    if (entry->is_nup) {
+        snprintf(out_msg, out_msg_sz, "Native Loader Boot needs a RAW folder, not a .nup");
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
 
     nupLogf("[mods] Native Loader package uses base ExeFS; named-pack ExeFS overlays are not applied\n");
 

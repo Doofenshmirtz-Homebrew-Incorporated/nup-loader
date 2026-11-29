@@ -16,6 +16,7 @@
 #include "log.h"
 #include "native_boot.h"
 #include "nup.h"
+#include "nup_romfs.h"
 #include "nupvfs_proto.h"
 #include "svc_hipc.h"
 #include "trace.h"
@@ -45,6 +46,12 @@ static bool g_sd_open = false;
 static NupArchive g_nup = {};
 ModuleSet g_mods = {};
 static bool g_from_once_autolaunch = false;
+// Set once a .nup launch has failed with NSOs still mapped (refuse_later_launches): the menu
+// then refuses A and Y, the in-process launches, until this process ends. Going back to the
+// homebrew menu (+ or B) keeps the process, so the line names closing the software from HOME.
+static bool g_launches_refused = false;
+#define NUP_RESTART_LINE "close the software from the HOME menu, then start the homebrew menu again (hold R), " \
+                         "before launching another game"
 
 static u64 read_donor_cfg(FsFileSystem* sd, bool want_sw1) {
     if (!sd) return 0;
@@ -201,7 +208,7 @@ static u32 read_pfs0_npdm_sysres(FsFileSystem* sd, const char* path) {
 static bool read_target_npdm(FsFileSystem* sd, const NupEntry* entry,
                              u8* buf, size_t buf_sz, u32* out_sz) {
     if (out_sz) *out_sz = 0;
-    if (!sd || !entry || !buf || buf_sz < 0x80) return false;
+    if (!sd || !entry || entry->is_nup || !buf || buf_sz < 0x80) return false;
     const size_t base_len = strnlen(entry->path, sizeof(entry->path));
     if (base_len == 0 || base_len >= sizeof(entry->path)) return false;
     static const char* const suffixes[2] = { "/game/exefs/main.npdm", "/exefs/main.npdm" };
@@ -231,6 +238,9 @@ static bool read_target_npdm(FsFileSystem* sd, const NupEntry* entry,
 }
 
 static u32 read_target_sysres(FsFileSystem* sd, const NupEntry* entry) {
+    if (!sd || !entry || !entry->path[0]) return 0;
+    // A .nup's main.npdm is inside the archive; nupProbe read its sysres when the entry was made.
+    if (entry->is_nup) return entry->npdm_sysres;
     static u8 npdm[0x2000];
     u32 sz = 0;
     if (!read_target_npdm(sd, entry, npdm, sizeof(npdm), &sz) || sz < 0x18)
@@ -732,10 +742,26 @@ static void shrink_libnx_heap_for_game(void) {
         return;
     }
     if (romfs_hi > high) high = romfs_hi;
-
     if (g_mods.count > MAX_LOADED_MODULES) {
         nupLogf("[5/6] heap shrink skipped: invalid module count %u\n", g_mods.count);
         return;
+    }
+    // A .nup's TOC stays in use after the handoff: the game's RomFS reads take each file's
+    // archive offset from it (nup_romfs.c).
+    if (g_nup.toc_buf) {
+        const u64 base = (u64)(uintptr_t)g_nup.toc_buf;
+        if (g_nup.toc_size > UINT64_MAX - base) {
+            nupLogf("[5/6] heap shrink skipped: toc_buf range wrap\n");
+            return;
+        }
+        const u64 toc_end = base + g_nup.toc_size;
+        if (base >= heap_base && base < heap_limit) {
+            if (toc_end > heap_limit) {
+                nupLogf("[5/6] heap shrink skipped: toc_buf exceeds heap_limit\n");
+                return;
+            }
+            if (toc_end > high) high = toc_end;
+        }
     }
     for (u32 i = 0; i < g_mods.count; i++) {
         if (g_mods.mods[i].src_buf) {
@@ -840,9 +866,146 @@ static void shrink_libnx_heap_for_game(void) {
             (unsigned long long)tot_before);
 }
 
+// Whether a TOC title id names a title: its application bits, bits 12-55, are not all zero.
+//     (tid & 0x00FFFFFFFFFFF000) != 0
+// Bits 56-63 are the platform (0x01 Switch 1, 0x04 Switch 2) and bits 0-11 the program index or
+// content type, so neither 0 nor build_nup.py's default --tid 0x0400000000000000 names one.
+static bool toc_tid_names_title(u64 tid) {
+    return (tid & 0x00FFFFFFFFFFF000ull) != 0;
+}
+
+// The title id the game runs under (sel_tid). It becomes caps.target_tid and so svc_hipc's
+// g_title_id, which keys the saves, the RomFS mods, the DLC and the ByProgramId matches.
+// BASE rule: the TOC id nupOpenFull took from the best code part, else entry->title_id, which is
+// main.npdm's ACI0 id (all a RAW dump has: nupOpenRaw leaves g_nup.title_id at 0). A TOC id that
+// names no title (toc_tid_names_title) counts as absent. entry->title_id keys the rest: the menu,
+// the audit and trace file names, the ExeFS mods and the donor pivot.
+static u64 select_title_id(const NupEntry* entry) {
+    return toc_tid_names_title(g_nup.title_id) ? g_nup.title_id : entry->title_id;
+}
+
+// What nupOpenFull found in a .nup's TOC: the parts the ExeFS and RomFS layers come from. toc_tid
+// is the id nupOpenFull took from the best code part, sel_tid the one the game runs under.
+static void log_nup_toc(const NupEntry* entry) {
+    nupLogf("[2/6] TOC loaded: parts=%u dirs=%llu files=%llu romfs_layers=%u toc_tid=%016llx sel_tid=%016llx "
+            "codec_nonzero=%llu\n",
+            g_nup.part_count, (unsigned long long)g_nup.dir_count,
+            (unsigned long long)g_nup.file_count, g_nup.romfs_layer_count,
+            (unsigned long long)g_nup.title_id, (unsigned long long)select_title_id(entry),
+            (unsigned long long)g_nup.codec_nonzero);
+    for (u32 pi = 0; pi < g_nup.part_count && pi < 16; pi++) {
+        const NupPartEntry* pe = &g_nup.parts[pi];
+        nupLogf("  part[%u]: tid=%016llx kind=%u flags=0x%x ver=%u exefs=%u romfs=%u\n",
+                pi, (unsigned long long)pe->title_id, pe->kind, pe->flags,
+                pe->version, pe->exefs_dir_idx, pe->romfs_dir_idx);
+    }
+}
+
+// One line when select_title_id splits what a .nup's TOC id and its ACI0 id key. A TOC id that
+// names a title is the one it picks, so any difference between the two splits them; the mask on
+// bits 0-11 only picks the wording. One that names no title is set aside for the ACI0 id, and the
+// line says so unless the ACI0 id is 0 or the two differ in bits 0-11 alone.
+static void log_title_ids(const NupEntry* entry) {
+    const u64 toc = g_nup.title_id, aci0 = entry->title_id;
+    const bool same_above_bit11 = (toc & ~0xFFFull) == (aci0 & ~0xFFFull);
+    if (toc_tid_names_title(toc)) {
+        if (toc != aci0)
+            nupLogf("[tid] TOC id %016llx != main.npdm ACI0 id %016llx (%s): saves, RomFS mods, DLC, "
+                    "ByProgramId matches and caps use the TOC id; the menu, audit/trace file names, ExeFS "
+                    "mods and the pivot use the ACI0 id\n",
+                    (unsigned long long)toc, (unsigned long long)aci0,
+                    same_above_bit11 ? "only bits 0-11 differ, as for an update part (+0x800) or another "
+                                       "program of the same title"
+                                     : "they differ above bit 11 too");
+        return;
+    }
+    if (!aci0 || same_above_bit11)
+        return;
+    nupLogf("[tid] TOC id %016llx names no title (bits 12-55 all 0, like build_nup.py's default --tid): "
+            "saves, RomFS mods, DLC, ByProgramId matches and caps use the main.npdm ACI0 id %016llx, "
+            "as the menu, audit/trace file names, ExeFS mods and the pivot do\n",
+            (unsigned long long)toc, (unsigned long long)aci0);
+}
+
+// The .nup RomFS files nupRomfsBuild would refuse: codec != 0, since nothing on the IPC path
+// decompresses. Run right after nupOpenFull, before anything is mapped. Returns how many, after
+// one log line naming the first (copied to first, as the TOC goes with nupClose). 0 too when the
+// scan could not run, which it logs: the check after hooksInit still stands then.
+static u32 scan_compressed_romfs(bool launch, char* first, size_t first_sz) {
+    NupRomfsScan scan;
+    if (!nupRomfsScan(&g_nup, &scan)) {
+        nupLogf("[romfs] the .nup's RomFS could not be scanned for compressed files; the check after hooksInit still runs\n");
+        return 0;
+    }
+    if (!scan.compressed)
+        return 0;
+    snprintf(first, first_sz, "%.*s", (int)scan.first_name_len, scan.first_name);
+    nupLogf("[!] %u RomFS files of the .nup are compressed (codec != 0, first '%s' with codec %u), which "
+            "the loader does not serve: %s\n", scan.compressed, first, scan.first_codec,
+            launch ? "not starting the game" : "a launch would refuse it");
+    return scan.compressed;
+}
+
+// Whether elfLoadNupModules left anything mapped by ldr:ro: the modules it counted, and one whose
+// MOD0 check failed after the mapping (load_one_nso_ex keeps that one's nro_base and buffer).
+static bool mods_left_mapped(const ModuleSet* set) {
+    for (u32 i = 0; i < MAX_LOADED_MODULES; i++) {
+        if (set->mods[i].nro_base)
+            return true;
+    }
+    return false;
+}
+
+// Closes the two sessions launch_nup opened, HEN's SM proxy and the nupvfs plugin, for a .nup
+// launch that returns before the handoff, and clears svc_hipc's copy of the plugin session with
+// it. Each handle is left INVALID_HANDLE, so a second call closes nothing. svc_hipc's copy of
+// hen_sm (hooksInit's) stays until the next hooksInit; only a running game's GetService reads it.
+// Her RAW returns keep their own closes, or none, as at c7bdee6.
+static void close_launch_sessions(Handle* hen_sm, Handle* vfs_h) {
+    if (*vfs_h != INVALID_HANDLE) {
+        svcCloseHandle(*vfs_h);
+        *vfs_h = INVALID_HANDLE;
+        nupSvcHipcSetVfsPlugin(INVALID_HANDLE, 0);
+    }
+    if (*hen_sm != INVALID_HANDLE) {
+        svcCloseHandle(*hen_sm);
+        *hen_sm = INVALID_HANDLE;
+    }
+}
+
+// For a .nup launch that stops after elfLoadNupModules mapped NSOs. The loader never unloads them
+// (it makes no ldrRoUnloadNro call) or frees their buffers, and the next launch starts g_mods and
+// the RomFS tables afresh, so its shrink_libnx_heap_for_game would not see the old buffers: its
+// svcSetHeapSize could fail, and the game's SetHeapSize would then reach the kernel without being
+// virtualized. The mappings and the loader's ldr:ro session last as long as this process, and
+// going back to the homebrew menu keeps it: a loader started from there again would begin
+// unlocked over them, and kaiHEN's ro may refuse its ldrRoInitialize (one context per process).
+// So the lines name closing the software from the HOME menu, and in UI mode the menu refuses A
+// and Y from now on; R (Native Loader Boot) leaves this process for the donor and stays. A
+// headless launch (hbmenu argv, once:) leaves main() right after, into hbmenu in this same
+// process; main() then shows the advice on screen too (show_headless_refusal), since otherwise
+// only the log would have it. The caller closes the sessions (close_launch_sessions). Her RAW
+// error paths have the same exposure upstream and are left as they are.
+static void refuse_later_launches(bool headless) {
+    nupLogf("[!] the failed .nup launch leaves its NSOs mapped by ldr:ro (the loader never unloads them) "
+            "until this process ends, and going back to the homebrew menu keeps the process%s; "
+            NUP_RESTART_LINE "\n", headless ? "" : ": the menu refuses A and Y from now on");
+    g_launches_refused = true;
+    if (headless)
+        return;
+    printf("  [!] Its NSOs stay mapped until this process ends, and + does not end it.\n"
+           "      Close the software from the HOME menu, then start the homebrew menu\n"
+           "      again (hold R), before launching another game.\n");
+    consoleUpdate(NULL);
+}
+
 static Result audit_nup(const NupEntry* entry, char* out_status, size_t out_status_sz) {
     if (!entry)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    // A launch that failed after nupOpenFull leaves its TOC and archive open, and the opens
+    // below start from a memset.
+    if (g_nup.is_nup)
+        nupClose(&g_nup);
     consoleClear();
     printf("  Static Audit: %s\n", entry->label);
     printf("  Title ID: %016llx\n\n", (unsigned long long)entry->title_id);
@@ -852,28 +1015,53 @@ static Result audit_nup(const NupEntry* entry, char* out_status, size_t out_stat
     snprintf(audit_path, sizeof(audit_path), "/kaihen/audits/%016llx.txt",
              (unsigned long long)entry->title_id);
     nupLogInit(&g_sd, audit_path);
-    nupLogf("=== nup-loader [build=" NUP_BUILD_TAG "] STATIC AUDIT: %s (tid=%016llx, RAW) ===\n",
-            entry->path, (unsigned long long)entry->title_id);
+    nupLogf("=== nup-loader [build=" NUP_BUILD_TAG "] STATIC AUDIT: %s (tid=%016llx, %s) ===\n",
+            entry->path, (unsigned long long)entry->title_id, entry->is_nup ? "NUP" : "RAW");
 
     NupFileInfo exefs[NUP_MAX_EXEFS_FILES];
     u32 exefs_count = 0;
-    if (!nupProbeRaw(&g_sd, entry->path, NULL, exefs, &exefs_count)) {
-        nupLogf("[!] nupProbeRaw failed\n");
-        nupLogClose();
-        if (out_status && out_status_sz)
-            snprintf(out_status, out_status_sz, "audit failed: probe raw");
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    }
-    Result rc = nupOpenRaw(&g_nup, &g_sd, entry->path);
-    if (R_FAILED(rc)) {
-        nupLogf("[!] open failed: 0x%x\n", rc);
-        nupLogClose();
-        if (out_status && out_status_sz)
-            snprintf(out_status, out_status_sz, "audit open failed: 0x%x", rc);
-        return rc;
+    Result rc;
+    if (entry->is_nup) {
+        if (!nupProbe(&g_sd, entry->path, NULL, exefs, &exefs_count)) {
+            nupLogf("[!] nupProbe failed: %s\n", nupLastProbeError());
+            nupLogClose();
+            if (out_status && out_status_sz)
+                snprintf(out_status, out_status_sz, "audit failed: probe nup: %s", nupLastProbeError());
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+        nupLogf("[2/6] .nup probed: exefs=%u npdm_sysres=0x%x\n", exefs_count, nupLastProbeNpdmSysres());
+        rc = nupOpenFull(&g_nup, &g_sd, entry->path);
+        if (R_FAILED(rc)) {
+            nupLogf("[!] nupOpenFull failed: 0x%x (%s)\n", rc, nupLastOpenError());
+            nupLogClose();
+            if (out_status && out_status_sz)
+                snprintf(out_status, out_status_sz, "audit open failed: 0x%x (%s)", rc, nupLastOpenError());
+            return rc;
+        }
+        log_nup_toc(entry);
+        log_title_ids(entry);
+        // The audit reads only the ExeFS, so it goes on; the line tells what a launch would do.
+        char first[0x80];
+        scan_compressed_romfs(false, first, sizeof(first));
+    } else {
+        if (!nupProbeRaw(&g_sd, entry->path, NULL, exefs, &exefs_count)) {
+            nupLogf("[!] nupProbeRaw failed\n");
+            nupLogClose();
+            if (out_status && out_status_sz)
+                snprintf(out_status, out_status_sz, "audit failed: probe raw");
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+        rc = nupOpenRaw(&g_nup, &g_sd, entry->path);
+        if (R_FAILED(rc)) {
+            nupLogf("[!] open failed: 0x%x\n", rc);
+            nupLogClose();
+            if (out_status && out_status_sz)
+                snprintf(out_status, out_status_sz, "audit open failed: 0x%x", rc);
+            return rc;
+        }
     }
 
-    const u64 sel_tid = g_nup.title_id ? g_nup.title_id : entry->title_id;
+    const u64 sel_tid = select_title_id(entry);
 
     ModuleSet audit_mods = {};
     rc = elfLoadNupModulesForAudit(&audit_mods, &g_nup, exefs, exefs_count);
@@ -916,6 +1104,10 @@ static Result audit_nup(const NupEntry* entry, char* out_status, size_t out_stat
 static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) {
     if (!entry)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    // A launch that failed after nupOpenFull leaves its TOC and archive open, and the opens
+    // below start from a memset.
+    if (g_nup.is_nup)
+        nupClose(&g_nup);
     Handle hen_sm = INVALID_HANDLE;
     Handle vfs_h = INVALID_HANDLE;
     NupVfsInfo vfs_info = {};
@@ -991,7 +1183,11 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
             target_stack == NUP_STACK_SWITCH1 ? "Switch1" :
             target_stack == NUP_STACK_SWITCH2 ? "Switch2" : "unknown");
 
-    if (vfs_active && (vfs_info.flags & NUPVFS_FLAG_NATIVE)) {
+    // The native package is packed from SD folder files and its nupvfs.nso serves SD folders
+    // only, so a .nup always boots in-process.
+    if (vfs_active && (vfs_info.flags & NUPVFS_FLAG_NATIVE) && entry->is_nup)
+        nupLogf("[native-boot] Native Loader Boot is on, but a .nup boots in-process (the native path reads SD folders only)\n");
+    if (vfs_active && (vfs_info.flags & NUPVFS_FLAG_NATIVE) && !entry->is_nup) {
         nupLogf("[mods] Native Loader path selected: pack ExeFS overlays are not applied by this path\n");
         char msg[0x100] = {};
         if (R_SUCCEEDED(nupArmNativeLoaderBoot(&g_sd, entry, msg, sizeof(msg)))) {
@@ -1100,25 +1296,60 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     Result rc = ldrRoInitialize();
     if (R_FAILED(rc)) {
         nupLogf("[!] ldrRoInitialize failed: 0x%x\n", rc);
+        if (entry->is_nup)
+            close_launch_sessions(&hen_sm, &vfs_h);
         return rc;
     }
 
     NupFileInfo exefs[NUP_MAX_EXEFS_FILES];
     u32 exefs_count = 0;
-    if (!nupProbeRaw(&g_sd, entry->path, NULL, exefs, &exefs_count)) {
-        nupLogf("[!] nupProbeRaw failed\n");
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    if (entry->is_nup) {
+        if (!nupProbe(&g_sd, entry->path, NULL, exefs, &exefs_count)) {
+            nupLogf("[!] nupProbe failed: %s\n", nupLastProbeError());
+            close_launch_sessions(&hen_sm, &vfs_h);
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+        nupLogf("[2/6] .nup probed: exefs=%u npdm_sysres=0x%x\n", exefs_count, nupLastProbeNpdmSysres());
+        if (!headless) { printf("  [2/6] Loading NUP TOC into RAM...\n"); consoleUpdate(NULL); }
+        rc = nupOpenFull(&g_nup, &g_sd, entry->path);
+        if (R_FAILED(rc)) {
+            // nupOpenFull has closed the archive and freed the TOC itself.
+            nupLogf("[!] nupOpenFull failed: 0x%x (%s)\n", rc, nupLastOpenError());
+            close_launch_sessions(&hen_sm, &vfs_h);
+            return rc;
+        }
+        log_nup_toc(entry);
+        log_title_ids(entry);
+        // The RomFS build after hooksInit would fail on these, with this launch's NSOs mapped by
+        // then: refuse now, while nothing is. That check stays for the other causes.
+        char first[0x80];
+        const u32 compressed = scan_compressed_romfs(true, first, sizeof(first));
+        if (compressed) {
+            if (!headless) {
+                printf("  [!] Not starting: %u RomFS files in this .nup are compressed, which the loader cannot serve (first '%.32s')\n",
+                       compressed, first);
+                consoleUpdate(NULL);
+            }
+            nupClose(&g_nup);
+            close_launch_sessions(&hen_sm, &vfs_h);
+            return MAKERESULT(2, 1002);
+        }
+    } else {
+        if (!nupProbeRaw(&g_sd, entry->path, NULL, exefs, &exefs_count)) {
+            nupLogf("[!] nupProbeRaw failed\n");
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        }
+        if (!headless) { printf("  [2/6] Opening raw folder %s...\n", entry->path); consoleUpdate(NULL); }
+        rc = nupOpenRaw(&g_nup, &g_sd, entry->path);
+        if (R_FAILED(rc)) {
+            nupLogf("[!] nupOpenRaw failed: 0x%x\n", rc);
+            return rc;
+        }
+        nupLogf("[2/6] RAW opened: %s exefs=%u romfs=%d (%s) app_root=%s\n",
+                entry->path, exefs_count, g_nup.has_romfs ? 1 : 0,
+                g_nup.raw_romfs_root[0] ? g_nup.raw_romfs_root : "none",
+                g_nup.raw_app_root);
     }
-    if (!headless) { printf("  [2/6] Opening raw folder %s...\n", entry->path); consoleUpdate(NULL); }
-    rc = nupOpenRaw(&g_nup, &g_sd, entry->path);
-    if (R_FAILED(rc)) {
-        nupLogf("[!] nupOpenRaw failed: 0x%x\n", rc);
-        return rc;
-    }
-    nupLogf("[2/6] RAW opened: %s exefs=%u romfs=%d (%s) app_root=%s\n",
-            entry->path, exefs_count, g_nup.has_romfs ? 1 : 0,
-            g_nup.raw_romfs_root[0] ? g_nup.raw_romfs_root : "none",
-            g_nup.raw_app_root);
 
     if (!headless) { printf("  [3/6] Mapping ExeFS NSOs via ldr:ro...\n"); consoleUpdate(NULL); }
     rc = elfLoadNupModules(&g_mods, &g_nup, exefs, exefs_count);
@@ -1126,12 +1357,17 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
         nupLogf("[!] elfLoadNupModules failed: 0x%x\n", rc);
         nupLogFlush();
         nupClose(&g_nup);
+        if (entry->is_nup) {
+            if (mods_left_mapped(&g_mods))
+                refuse_later_launches(headless);
+            close_launch_sessions(&hen_sm, &vfs_h);
+        }
         return rc;
     }
     nupLogf("[3/6] ExeFS mapped: %u modules\n", g_mods.count);
     nupLogFlush();
 
-    const u64 sel_tid = g_nup.title_id ? g_nup.title_id : entry->title_id;
+    const u64 sel_tid = select_title_id(entry);
     elfAttachSwitch1Compat(&g_mods, sel_tid, target_stack == NUP_STACK_SWITCH1);
     NupRuntimeCapabilities caps = {};
     nupCollectRuntimeCaps(&caps, &g_nup, exefs, exefs_count, &g_mods, sel_tid);
@@ -1147,6 +1383,17 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     hooksInit(&g_nup, &g_sd, &caps, hen_sm);
     vfsRomfsSetProgressCallback(NULL);
     if (!headless && g_romfs_ui_printed) { printf("\n"); consoleUpdate(NULL); }
+    // nupSvcHipcInit built the .nup's RomFS tables just now. Without them every RomFS mount of
+    // the game would fail with 0x7D402 (fsp-srv's TargetNotFound), so stop here and say why.
+    if (g_nup.is_nup && g_nup.has_romfs && !nupSvcHipcActiveRomfsReady()) {
+        nupLogf("[!] the .nup's RomFS tables were not built (see the [romfs] lines): not starting the game\n");
+        nupLogFlush();
+        nupClose(&g_nup);
+        if (!headless) { printf("  [!] The .nup's RomFS could not be built; see %s\n", log_path); consoleUpdate(NULL); }
+        refuse_later_launches(headless);
+        close_launch_sessions(&hen_sm, &vfs_h);
+        return MAKERESULT(2, 1002);
+    }
     if (!headless) { printf("  [4/6] Relocating %u modules...\n", g_mods.count); consoleUpdate(NULL); }
     nupLogf("[4/6] VFS/hooks ready, relocating %u modules...\n", g_mods.count);
     nupLogFlush();
@@ -1155,6 +1402,11 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     if (R_FAILED(rc)) {
         nupLogf("[!] elfRelocateAll failed: 0x%x\n", rc);
         nupLogFlush();
+        if (g_nup.is_nup) {
+            nupClose(&g_nup);
+            refuse_later_launches(headless);
+            close_launch_sessions(&hen_sm, &vfs_h);
+        }
         return rc;
     }
 
@@ -1172,6 +1424,11 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
             (unsigned long long)startup_addr, (unsigned long long)main_addr);
     if (!init_start_addr && !main_addr) {
         nupLogf("[!] entry symbol not found!\n");
+        if (g_nup.is_nup) {
+            nupClose(&g_nup);
+            refuse_later_launches(headless);
+            close_launch_sessions(&hen_sm, &vfs_h);
+        }
         return MAKERESULT(Module_Libnx, LibnxError_NotFound);
     }
 
@@ -1287,6 +1544,32 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     return 0;
 }
 
+// After a headless .nup launch failed with NSOs mapped (refuse_later_launches): main() is about
+// to return into hbmenu in this same process, so put the advice on screen and wait for a button.
+// Only .nup failures set g_launches_refused, so a RAW headless launch never shows this.
+static void show_headless_refusal(void) {
+    fflush(stdout);  // nothing pending may reach the console before consoleInit has set it up
+    consoleInit(NULL);
+    printf("\n  [!] A .nup launch failed after its NSOs were mapped; the loader's log in\n"
+           "      /kaihen has the details. They stay mapped until this process ends, and\n"
+           "      going back to the homebrew menu does not end it. Close the software from\n"
+           "      the HOME menu, then start the homebrew menu again (hold R), before\n"
+           "      launching another game.\n\n"
+           "  Press any button to go back to the homebrew menu.\n");
+    consoleUpdate(NULL);
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    PadState pad;
+    padInitializeDefault(&pad);
+    padUpdate(&pad);  // a button still held from the launch (L for a vanilla boot) is not a press
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad))
+            break;
+        svcSleepThread(16000000ULL);
+    }
+    consoleExit(NULL);
+}
+
 int main(int argc, char** argv) {
     if (R_SUCCEEDED(fsOpenSdCardFileSystem(&g_sd)))
         g_sd_open = true;
@@ -1299,6 +1582,8 @@ int main(int argc, char** argv) {
          nupUiReadAutolaunch(&g_sd, &auto_entry, &auto_trace, &from_once))) {
         g_from_once_autolaunch = from_once;
         launch_nup(&auto_entry, true, auto_trace);
+        if (g_launches_refused)
+            show_headless_refusal();
         fsFsClose(&g_sd);
         return 0;
     }
@@ -1359,6 +1644,26 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        // A .nup launch failed with NSOs still mapped (refuse_later_launches): no in-process launch
+        // (A, Y) until this process ends. R stays, since Native Loader Boot leaves this process for
+        // the donor, and so do +, B, X and L.
+        if ((down & (HidNpadButton_A | HidNpadButton_Y)) && g_launches_refused) {
+            snprintf(status, sizeof(status), "a .nup launch failed earlier, so " NUP_RESTART_LINE);
+            nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
+            continue;
+        }
+
+        // The native package is packed from SD folder files and its nupvfs.nso serves SD folders
+        // only, so a .nup has nothing to pack. While A is refused, the hint says what to do instead.
+        if ((down & HidNpadButton_R) && g_sd_open && g_entry_count > 0 &&
+            g_cursor >= 0 && g_cursor < g_entry_count && g_entries[g_cursor].is_nup) {
+            snprintf(status, sizeof(status), "%s", g_launches_refused
+                     ? "Native Loader Boot needs a RAW folder, and a .nup launch failed earlier, so " NUP_RESTART_LINE
+                     : "Native Loader Boot needs a RAW folder; A boots this .nup in-process");
+            nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
+            continue;
+        }
+
         if ((down & HidNpadButton_R) && g_sd_open && g_entry_count > 0 &&
             g_cursor >= 0 && g_cursor < g_entry_count) {
             snprintf(status, sizeof(status), "Packing /kaihen/bin/game/next.nsp for Native Loader Boot...");
@@ -1397,6 +1702,8 @@ int main(int argc, char** argv) {
                         break;
                     svcSleepThread(16000000ULL);
                 }
+                if (g_launches_refused)
+                    snprintf(status, sizeof(status), "launch failed: 0x%x; " NUP_RESTART_LINE, rc);
                 nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
             }
         }

@@ -6,6 +6,16 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool has_nup_ext(const char* name) {
+    const size_t len = strlen(name);
+    if (len < 5) return false;
+    const char* ext = name + len - 4;
+    return ext[0] == '.' &&
+           (ext[1] == 'n' || ext[1] == 'N') &&
+           (ext[2] == 'u' || ext[2] == 'U') &&
+           (ext[3] == 'p' || ext[3] == 'P');
+}
+
 static bool already_listed(const NupEntry* entries, int count, const char* path) {
     if (!entries || !path || count <= 0)
         return false;
@@ -71,8 +81,32 @@ static void try_add_raw_entry(FsFileSystem* sd, const char* full_path,
     e->exefs_count = exefs_cnt;
 }
 
+// A .nup that does not probe is left out, and the menu says why (the last one only).
+static void try_add_nup_entry(FsFileSystem* sd, const char* full_path, const char* base_name,
+                              NupEntry* entries, int* count,
+                              char* skip_note, size_t skip_note_sz) {
+    if (*count >= MAX_NUP_ENTRIES || already_listed(entries, *count, full_path))
+        return;
+    u64 tid = 0;
+    u32 exefs_cnt = 0;
+    if (!nupProbe(sd, full_path, &tid, NULL, &exefs_cnt)) {
+        if (skip_note && skip_note_sz)
+            snprintf(skip_note, skip_note_sz, "Skipped %.40s: %s", base_name, nupLastProbeError());
+        return;
+    }
+    NupEntry* e = &entries[(*count)++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->label, sizeof(e->label), "%.54s", base_name);
+    snprintf(e->path, sizeof(e->path), "%s", full_path);
+    e->title_id = tid;
+    e->exefs_count = exefs_cnt;
+    e->is_nup = true;
+    e->npdm_sysres = nupLastProbeNpdmSysres();
+}
+
 static void scan_dir(FsFileSystem* sd, const char* dir_path,
-                     NupEntry* entries, int* count) {
+                     NupEntry* entries, int* count,
+                     char* skip_note, size_t skip_note_sz) {
     if (!sd || !dir_path || !dir_path[0] || !entries || !count ||
         *count < 0 || *count >= MAX_NUP_ENTRIES)
         return;
@@ -89,8 +123,13 @@ static void scan_dir(FsFileSystem* sd, const char* dir_path,
         if (!join_path(full, sizeof(full), dir_path, item->d_name))
             continue;
 
-        if (!sd_is_dir(sd, full))
+        if (!sd_is_dir(sd, full)) {
+            // A .nup archive is a file. A folder that happens to be named *.nup is still a RAW
+            // dump, so it takes the folder path below as before.
+            if (has_nup_ext(item->d_name))
+                try_add_nup_entry(sd, full, item->d_name, entries, count, skip_note, skip_note_sz);
             continue;
+        }
 
         try_add_raw_entry(sd, full, item->d_name, 0, entries, count);
         // Multi-program dumps (e.g. Switch 2 Edition game/program1/exefs+romfs)
@@ -124,7 +163,7 @@ void nupUiScanAll(FsFileSystem* sd, NupEntry* entries, int* out_count,
         "/switch/KaiDump/dumps", "/backups", "/games", "/nup", "/NUX", "/backups/nup", "/backups/NUX", "/"
     };
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-        scan_dir(sd, dirs[i], entries, out_count);
+        scan_dir(sd, dirs[i], entries, out_count, skip_note, skip_note_sz);
 }
 
 void nupUiDrawMenu(const NupEntry* entries, int count, int cursor,
@@ -133,13 +172,14 @@ void nupUiDrawMenu(const NupEntry* entries, int count, int cursor,
     printf("  kaiHEN Raw Game Loader (In-Process)\n");
     printf("  ===================================\n\n");
     if (!entries || count <= 0) {
-        printf("  No unpacked game folders found.\n");
-        printf("  Place <App Name>/game/exefs+romfs in /switch/KaiDump/dumps, /backups, /games, /NUX, or /.\n\n");
+        printf("  No .nup archives or unpacked game folders found.\n");
+        printf("  Place a .nup or <App Name>/game/exefs+romfs in /switch/KaiDump/dumps, /backups, /games, /NUX, or /.\n\n");
     } else {
         for (int i = 0; i < count; i++) {
             const NupEntry* e = &entries[i];
-            printf("  %s %016llx  %s (%u exefs)\n",
+            printf("  %s [%s] %016llx  %s (%u exefs)\n",
                    i == cursor ? ">" : " ",
+                   e->is_nup ? "NUP" : "RAW",
                    (unsigned long long)e->title_id, e->label, e->exefs_count);
         }
         printf("\n");
@@ -151,6 +191,19 @@ void nupUiDrawMenu(const NupEntry* entries, int count, int cursor,
     if (skip_note && skip_note[0])
         printf("  [!] %s\n", skip_note);
     consoleUpdate(NULL);
+}
+
+// An autolaunch or argv path, probed as the menu would list it. A RAW folder (one named *.nup
+// included) goes through nupProbeRaw first, with the same calls as before .nup support. Only a
+// path that is not one is tried as a .nup archive, which is a file. out's path and label stay.
+static bool probe_entry(FsFileSystem* sd, const char* path, NupEntry* out) {
+    if (nupProbeRaw(sd, path, &out->title_id, NULL, &out->exefs_count))
+        return true;
+    if (!has_nup_ext(path) || !nupProbe(sd, path, &out->title_id, NULL, &out->exefs_count))
+        return false;
+    out->is_nup = true;
+    out->npdm_sysres = nupLastProbeNpdmSysres();
+    return true;
 }
 
 bool nupUiReadAutolaunch(FsFileSystem* sd, NupEntry* out, bool* out_trace, bool* out_was_once) {
@@ -210,17 +263,13 @@ bool nupUiReadAutolaunch(FsFileSystem* sd, NupEntry* out, bool* out_trace, bool*
     if (plen == 0 || plen >= sizeof(out->path) || plen >= FS_MAX_PATH)
         return false;
 
-    u64 tid = 0;
-    u32 exefs_cnt = 0;
-    if (!nupProbeRaw(sd, p, &tid, NULL, &exefs_cnt))
-        return false;
-
-    memset(out, 0, sizeof(*out));
-    memcpy(out->path, p, plen + 1);
+    NupEntry tmp = {};
+    memcpy(tmp.path, p, plen + 1);
     const char* base = strrchr(p, '/');
-    snprintf(out->label, sizeof(out->label), "%.54s", (base && base[1]) ? (base + 1) : p);
-    out->title_id = tid;
-    out->exefs_count = exefs_cnt;
+    snprintf(tmp.label, sizeof(tmp.label), "%.54s", (base && base[1]) ? (base + 1) : p);
+    if (!probe_entry(sd, p, &tmp))
+        return false;
+    *out = tmp;
     if (out_trace) *out_trace = trace;
     return true;
 }
@@ -293,17 +342,13 @@ bool nupUiProbeArgv(FsFileSystem* sd, int argc, char** argv, NupEntry* out, bool
     memcpy(clean, p, len);
     clean[len] = '\0';
 
-    u64 tid = 0;
-    u32 exefs_cnt = 0;
-    if (!nupProbeRaw(sd, clean, &tid, NULL, &exefs_cnt))
-        return false;
-
-    memset(out, 0, sizeof(*out));
-    memcpy(out->path, clean, len + 1);
+    NupEntry tmp = {};
+    memcpy(tmp.path, clean, len + 1);
     const char* base = strrchr(clean, '/');
-    snprintf(out->label, sizeof(out->label), "%.54s", (base && base[1]) ? (base + 1) : clean);
-    out->title_id = tid;
-    out->exefs_count = exefs_cnt;
+    snprintf(tmp.label, sizeof(tmp.label), "%.54s", (base && base[1]) ? (base + 1) : clean);
+    if (!probe_entry(sd, clean, &tmp))
+        return false;
+    *out = tmp;
     if (out_trace) *out_trace = trace;
     return true;
 }
