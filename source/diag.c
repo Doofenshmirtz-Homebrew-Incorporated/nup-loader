@@ -67,7 +67,10 @@ static bool is_readable_addr(u64 addr, size_t len) {
     u32 pi = 0;
     if (R_FAILED(svcQueryMemory(&mi, &pi, addr)))
         return false;
-    return (mi.perm & Perm_R) != 0 && (addr + len) <= (mi.addr + mi.size);
+    if ((mi.perm & Perm_R) == 0 || addr < mi.addr)
+        return false;
+    u64 off = addr - mi.addr;
+    return off < mi.size && (u64)len <= mi.size - off;
 }
 
 static void dump_hex_bytes(const char* label, u64 addr, size_t len) {
