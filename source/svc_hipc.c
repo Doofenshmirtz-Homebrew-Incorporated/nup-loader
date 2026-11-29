@@ -1611,7 +1611,7 @@ static void format_save_dir(u64 app_id, u8 save_type, u16 index, u64 sys_id, cha
 static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m, const u8* req_buf,
                                bool with_user_buf, u64 ubuf_sz) {
     ParsedIpc req;
-    if (!parse_ipc_request(req_buf, sess->is_domain, &req))
+    if (!parse_ipc_request(req_buf, sess->is_domain, &req) || req.is_tipc)
         return false;
 
     // Control cmd 0: ConvertCurrentObjectToDomain
@@ -2178,6 +2178,18 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
             if (vo->kind != VOBJ_NONE && parse_ipc_request(req_buf, vo->is_domain, &req)) {
                 if (req.type == 2u || req.type == 15u) { // Close
                     regs[0] = 0xF601u;
+                    return 1;
+                }
+                if (vo->kind != VOBJ_STANDIN && (req.is_tipc || req.type == 5u || req.type == 7u)) {
+                    if (req.is_tipc) {
+                        write_tipc_reply(m, FS_RC_UNSUPPORTED, INVALID_HANDLE);
+                    } else if (req.cmd == 3u) { // QueryPointerBufferSize
+                        const u16 psz = 0x800u;
+                        write_cmif_reply(m, false, 0, &psz, sizeof(psz), 0, INVALID_HANDLE, INVALID_HANDLE);
+                    } else {
+                        write_cmif_reply(m, false, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                    }
+                    regs[0] = 0;
                     return 1;
                 }
                 if (handle_vobj_ipc(vo, m, &req)) {
