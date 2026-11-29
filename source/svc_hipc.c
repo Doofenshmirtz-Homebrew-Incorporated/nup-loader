@@ -68,6 +68,8 @@ typedef struct {
     FsFile file;            // For VOBJ_FILE
     FsDir dir;              // For VOBJ_DIR
     s64 cached_size;        // For VOBJ_FILE
+    u32 refs;               // In-flight IPC users, guarded by g_svc_lock
+    bool closing;           // Close requested while refs > 0
 } VirtualObj;
 
 typedef struct {
@@ -350,12 +352,39 @@ static void vobj_free_inner(VirtualObj* o) {
     memset(o, 0, sizeof(*o));
 }
 
+// Another thread may still be serving a request on this object: defer the free
+// to the last vobj_release() so the slot is not closed or reused under it.
+static void vobj_close_locked(VirtualObj* o) {
+    if (o->kind == VOBJ_NONE)
+        return;
+    if (o->refs)
+        o->closing = true;
+    else
+        vobj_free_inner(o);
+}
+
+static VirtualObj* vobj_acquire(VirtualObj* o) {
+    nupSpinLock(&g_svc_lock);
+    const bool ok = o->kind != VOBJ_NONE && !o->closing && o->refs != UINT32_MAX;
+    if (ok)
+        o->refs++;
+    nupSpinUnlock(&g_svc_lock);
+    return ok ? o : NULL;
+}
+
+static void vobj_release(VirtualObj* o) {
+    nupSpinLock(&g_svc_lock);
+    if (o->refs)
+        o->refs--;
+    if (!o->refs && o->closing)
+        vobj_free_inner(o);
+    nupSpinUnlock(&g_svc_lock);
+}
+
 static void vobj_free(u32 id) {
     if (!is_vobj(id)) return;
     nupSpinLock(&g_svc_lock);
-    VirtualObj* o = &g_vobjs[id - VOBJ_BASE];
-    if (o->kind != VOBJ_NONE)
-        vobj_free_inner(o);
+    vobj_close_locked(&g_vobjs[id - VOBJ_BASE]);
     nupSpinUnlock(&g_svc_lock);
 }
 
@@ -375,9 +404,7 @@ static Handle vhandle_alloc(const VirtualObj* init) {
 static void vhandle_free(Handle h) {
     if (!is_vhandle(h)) return;
     nupSpinLock(&g_svc_lock);
-    VirtualObj* o = &g_vhandles[h - VHANDLE_BASE];
-    if (o->kind != VOBJ_NONE)
-        vobj_free_inner(o);
+    vobj_close_locked(&g_vhandles[h - VHANDLE_BASE]);
     nupSpinUnlock(&g_svc_lock);
 }
 
@@ -1242,7 +1269,8 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
                 return true;
             }
             if (req->cmd == 1u || req->cmd == 2u || req->cmd == 4u) { // Clone
-                VirtualObj dup = *obj;
+                VirtualObj dup = { .kind = VOBJ_STANDIN, .is_domain = obj->is_domain };
+                memcpy(dup.standin_name, obj->standin_name, sizeof(dup.standin_name));
                 const Handle nh = vhandle_alloc(&dup);
                 write_cmif_reply(m, false, nh != INVALID_HANDLE ? 0 : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory),
                                  NULL, 0, 0, nh, INVALID_HANDLE);
@@ -1626,10 +1654,14 @@ static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m,
             regs[0] = 0;
             return true;
         }
-        VirtualObj* vo = &g_vobjs[req.domain_obj - VOBJ_BASE];
-        if (vo->kind != VOBJ_NONE && handle_vobj_ipc(vo, m, &req)) {
-            regs[0] = 0;
-            return true;
+        VirtualObj* vo = vobj_acquire(&g_vobjs[req.domain_obj - VOBJ_BASE]);
+        if (vo) {
+            const bool ok = handle_vobj_ipc(vo, m, &req);
+            vobj_release(vo);
+            if (ok) {
+                regs[0] = 0;
+                return true;
+            }
         }
         write_cmif_reply(m, true, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
         regs[0] = 0;
@@ -2173,18 +2205,22 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
 
         // 1. Standalone virtual handle (non-domain VOBJ_* or VOBJ_STANDIN)
         if (is_vhandle(h)) {
-            VirtualObj* vo = &g_vhandles[h - VHANDLE_BASE];
+            VirtualObj* vo = vobj_acquire(&g_vhandles[h - VHANDLE_BASE]);
             ParsedIpc req;
-            if (vo->kind != VOBJ_NONE && parse_ipc_request(req_buf, vo->is_domain, &req)) {
+            if (vo && parse_ipc_request(req_buf, vo->is_domain, &req)) {
                 if (req.type == 2u || req.type == 15u) { // Close
+                    vobj_release(vo);
                     regs[0] = 0xF601u;
                     return 1;
                 }
                 if (handle_vobj_ipc(vo, m, &req)) {
+                    vobj_release(vo);
                     regs[0] = 0;
                     return 1;
                 }
             }
+            if (vo)
+                vobj_release(vo);
             write_cmif_reply(m, false, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             regs[0] = 0;
             return 1;
