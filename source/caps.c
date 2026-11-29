@@ -80,7 +80,7 @@ void nupCollectRuntimeCaps(NupRuntimeCapabilities* caps, NupArchive* nup,
                 u32 aci0_off = 0, aci0_sz = 0;
                 memcpy(&aci0_off, npdm + 0x70, 4);
                 memcpy(&aci0_sz, npdm + 0x74, 4);
-                if (aci0_off + 0x38 <= rlen && aci0_sz >= 0x38 &&
+                if ((u64)aci0_off + 0x38 <= rlen && aci0_sz >= 0x38 &&
                     memcmp(npdm + aci0_off, "ACI0", 4) == 0) {
                     u32 sac_off = 0, sac_sz = 0;
                     memcpy(&sac_off, npdm + aci0_off + 0x28, 4);
