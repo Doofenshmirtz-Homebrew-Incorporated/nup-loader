@@ -3,6 +3,8 @@
 A standalone loader for the Nintendo Switch 2 (kaiHEN), built with devkitPro.
 Mod support untested, i dont use mods nor have any to test tbf.
 
+I will refuse to provide help/support on with topics of Piracy or pirated Games.
+
 
 ## Install
 
