@@ -1283,6 +1283,23 @@ static bool is_core_service(const char* name) {
     return false;
 }
 
+// Services the HEN SM proxy may open after the real SM denied them (0x1015).
+// The proxy looks services up with FS's registration, so anything not listed
+// here stays denied (or gets a stand-in) instead of escaping the donor's ACL.
+// Exact names only; core services are never proxied.
+static bool is_hen_proxy_allowed(const char* name) {
+    static const char* const allowed[] = {
+        "ectx:aw", "pctl:a", "pctl:r", "pctl:s", "ssl:s"
+    };
+    if (is_core_service(name))
+        return false;
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        if (strcmp(name, allowed[i]) == 0)
+            return true;
+    }
+    return false;
+}
+
 static const char* session_kind_name(TrackedSessionKind k) {
     switch (k) {
     case SESS_SM:      return "sm";
@@ -1392,7 +1409,9 @@ static bool handle_sm_ipc(u64* regs, Handle h, u8* m, const u8* req_buf, bool wi
         memcpy(fail_reply, m, sizeof(fail_reply));
         Handle ph = INVALID_HANDLE;
         Result prc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-        if (g_hen_sm != INVALID_HANDLE) {
+        if (!is_hen_proxy_allowed(svc_name)) {
+            prc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+        } else if (g_hen_sm != INVALID_HANDLE) {
             const SmServiceName encoded = smEncodeName(svc_name);
             Service proxy = {};
             serviceCreate(&proxy, g_hen_sm);
