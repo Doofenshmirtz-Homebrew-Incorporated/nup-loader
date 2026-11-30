@@ -70,6 +70,27 @@ static bool is_readable_addr(u64 addr, size_t len) {
     return (mi.perm & Perm_R) != 0 && (addr + len) <= (mi.addr + mi.size);
 }
 
+static size_t readable_span(u64 addr, size_t max) {
+    if (addr < 0x10000ULL)
+        return 0;
+    size_t span = 0;
+    while (span < max) {
+        const u64 cur = addr + span;
+        if (cur < addr)
+            break;
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, cur)) || !(mi.perm & Perm_R) || cur < mi.addr)
+            break;
+        const u64 off = cur - mi.addr;
+        if (off >= mi.size)
+            break;
+        const u64 rem = mi.size - off;
+        span += rem < (u64)(max - span) ? (size_t)rem : max - span;
+    }
+    return span;
+}
+
 static void dump_hex_bytes(const char* label, u64 addr, size_t len) {
     if (!is_readable_addr(addr, len)) {
         nupLogf("  %s @ 0x%llx: <unreadable>\n", label, (unsigned long long)addr);
@@ -186,7 +207,7 @@ static void dump_abort_info(const char* tag, const void* info) {
             if (is_readable_addr(q[i], 4)) {
                 const char* s = (const char*)(uintptr_t)q[i];
                 if (s[0] >= 0x20 && s[0] < 0x7f && s[1] >= 0x20 && s[1] < 0x7f) {
-                    nupLogf("  str[%d] = '%.120s'\n", i, s);
+                    nupLogf("  str[%d] = '%.*s'\n", i, (int)readable_span(q[i], 120), s);
                 } else if (i == 0 || i == 4 || i == 5) {
                     const u32 rv = *(const u32*)(uintptr_t)q[i];
                     if (rv != 0 && R_MODULE(rv) > 0 && R_MODULE(rv) < 512) {
