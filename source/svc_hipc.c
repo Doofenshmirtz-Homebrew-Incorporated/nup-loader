@@ -284,8 +284,9 @@ static void sort_dlcs(void) {
 
 // --- Session & virtual object tables ---
 
-static void session_register(Handle h, TrackedSessionKind kind) {
-    if (!h || h == INVALID_HANDLE) return;
+// Returns false if the handle is invalid or the table is full (handle left untracked).
+static bool session_register(Handle h, TrackedSessionKind kind) {
+    if (!h || h == INVALID_HANDLE) return false;
     nupSpinLock(&g_svc_lock);
     int empty = -1;
     for (int i = 0; i < MAX_SESSIONS; i++) {
@@ -293,7 +294,7 @@ static void session_register(Handle h, TrackedSessionKind kind) {
             g_sessions[i].kind = kind;
             g_sessions[i].is_domain = false;
             nupSpinUnlock(&g_svc_lock);
-            return;
+            return true;
         }
         if (empty < 0 && g_sessions[i].kind == SESS_NONE)
             empty = i;
@@ -304,6 +305,7 @@ static void session_register(Handle h, TrackedSessionKind kind) {
         g_sessions[empty].is_domain = false;
     }
     nupSpinUnlock(&g_svc_lock);
+    return empty >= 0;
 }
 
 static TrackedSession* session_find_locked(Handle h) {
@@ -1343,7 +1345,15 @@ static bool forward_control_track(u64* regs, Handle h, u8* m, const ParsedIpc* r
     Handle nh = INVALID_HANDLE;
     extract_reply_info(m, false, &res, &nh);
     if (R_SUCCEEDED(res) && nh != INVALID_HANDLE) {
-        session_register(nh, kind);
+        if (!session_register(nh, kind)) {
+            // Never hand out an untracked clone: it would bypass the VFS.
+            svcCloseHandle(nh);
+            write_cmif_reply(m, false, MAKERESULT(Module_Libnx, LibnxError_OutOfMemory),
+                             NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+            log_preserving(m, "[svc-ipc] %s clone h=0x%x -> 0x%x NOT tracked (session table full), closed\n",
+                           session_kind_name(kind), h, nh);
+            return true;
+        }
         nupSpinLock(&g_svc_lock);
         TrackedSession* ns = session_find_locked(nh);
         if (ns) ns->is_domain = parent_dom;
@@ -1430,14 +1440,24 @@ static bool handle_sm_ipc(u64* regs, Handle h, u8* m, const u8* req_buf, bool wi
 
     // 4. Tag tracked sysmodule sessions
     if (R_SUCCEEDED(krc) && R_SUCCEEDED(ipc_rc) && out_h != INVALID_HANDLE) {
+        TrackedSessionKind kind = SESS_NONE;
         if (strcmp(svc_name, "fsp-srv") == 0)
-            session_register(out_h, SESS_FSP_SRV);
+            kind = SESS_FSP_SRV;
         else if (strcmp(svc_name, "ldr:ro") == 0 || strcmp(svc_name, "ro:1") == 0)
-            session_register(out_h, SESS_LDR_RO);
+            kind = SESS_LDR_RO;
         else if (strcmp(svc_name, "aoc:u") == 0)
-            session_register(out_h, SESS_AOC);
+            kind = SESS_AOC;
         else if (strncmp(svc_name, "bcat:", 5) == 0)
-            session_register(out_h, SESS_BCAT);
+            kind = SESS_BCAT;
+        if (kind != SESS_NONE && !session_register(out_h, kind)) {
+            // These services must be intercepted: fail closed rather than leak a real handle.
+            svcCloseHandle(out_h);
+            const u32 rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+            if (req.is_tipc) write_tipc_reply(m, rc, INVALID_HANDLE);
+            else write_cmif_reply(m, false, rc, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+            log_preserving(m, "[svc-ipc] GetService('%s') h=0x%x NOT tracked (session table full), closed\n",
+                           svc_name, out_h);
+        }
     }
     (void)proxied;
 
@@ -2154,8 +2174,14 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         const Result rc = svcConnectToNamedPort(&out_h, name);
         regs[0] = rc;
         regs[1] = out_h;
-        if (R_SUCCEEDED(rc) && name && strcmp(name, "sm:") == 0)
-            session_register(out_h, SESS_SM);
+        if (R_SUCCEEDED(rc) && name && strcmp(name, "sm:") == 0 && !session_register(out_h, SESS_SM)) {
+            // An untracked sm: session would hand out untracked fsp-srv sessions.
+            svcCloseHandle(out_h);
+            regs[0] = KERNELRESULT(OutOfSessions);
+            regs[1] = INVALID_HANDLE;
+            nupLogf("[svc-ipc] ConnectToNamedPort('sm:') h=0x%x NOT tracked (session table full), closed\n",
+                    out_h);
+        }
         return 1;
     }
 
