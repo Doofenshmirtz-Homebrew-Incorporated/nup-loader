@@ -315,9 +315,8 @@ static TrackedSession* session_find_locked(Handle h) {
     return NULL;
 }
 
-static void session_forget(Handle h) {
+static void session_forget_locked(Handle h) {
     if (!h || h == INVALID_HANDLE) return;
-    nupSpinLock(&g_svc_lock);
     for (int i = 0; i < MAX_SESSIONS; i++) {
         if (g_sessions[i].handle == h) {
             g_sessions[i].handle = 0;
@@ -326,7 +325,6 @@ static void session_forget(Handle h) {
             break;
         }
     }
-    nupSpinUnlock(&g_svc_lock);
 }
 
 static u32 vobj_alloc(const VirtualObj* init) {
@@ -2110,8 +2108,12 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
             regs[0] = 0;
             return 1;
         }
-        session_forget(h);
-        return 0;
+        nupSpinLock(&g_svc_lock);
+        const Result rc = svcCloseHandle(h);
+        session_forget_locked(h);
+        nupSpinUnlock(&g_svc_lock);
+        regs[0] = rc;
+        return 1;
     }
 
     case 0x18: { // svcWaitSynchronization(out_idx: w1, handles: x1, num: w2, timeout: x3)
