@@ -95,6 +95,8 @@ void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void));
 
 // Dynamically scans an in-memory NRO image (prior to ldr:ro LoadNro) and patches
 // any `svc #n` (except 0x36) into thunks targeting nup_svc_entry using trailing
-// .text padding. Returns the number of patched SVC sites.
+// .text padding. Returns the number of patched SVC sites, or ELF_NRO_PATCH_FAILED
+// when intercepted sites were found but could not all be patched.
+#define ELF_NRO_PATCH_FAILED 0xFFFFFFFFu
 u32 elfPatchNroSvcs(u8* nro_buf, u64 nro_size, const char* tag);
 u32 elfGetSdkSvc29Off(void);

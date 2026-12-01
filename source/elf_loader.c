@@ -355,7 +355,7 @@ u32 elfGetSdkSvc29Off(void) {
     return g_sdk_svc29_off;
 }
 
-// Patch ONLY the 8 SVCs that nupSvcDispatch actually intercepts.
+// Patch ONLY the 9 SVCs that nupSvcDispatch actually intercepts.
 // Leaving all other SVCs (e.g. svcReturnFromException, svcBreak, svcArbitrateLock,
 // svcQueryMemory, svcExitThread, Switch 2 extended SVCs) untouched keeps them
 // 100% native with zero thunk overhead and zero risk to exception/thread handling.
@@ -367,6 +367,7 @@ static bool should_patch_svc(u32 imm) {
     case 0x1Fu: // svcConnectToNamedPort
     case 0x21u: // svcSendSyncRequest
     case 0x22u: // svcSendSyncRequestWithUserBuffer
+    case 0x23u: // svcSendAsyncRequestWithUserBuffer
     case 0x29u: // svcGetInfo
     case 0x2Cu: // svcMapPhysicalMemory
         return true;
@@ -509,7 +510,17 @@ u32 elfPatchNroSvcs(u8* nro_buf, u64 nro_size, const char* tag) {
         const u64 slack = (u64)ro_off > thunk_base ? (u64)ro_off - thunk_base : 0;
         nupLogf("[svc-patch] dynamic NRO '%s': %u SVC(s) found but only %lluB slack in .text\n",
                 tag ? tag : "nro", count, (unsigned long long)slack);
-        return 0;
+        return ELF_NRO_PATCH_FAILED;
+    }
+    // Every site and thunk lies in [text_off + scan_start, lit_off): if that span fits in
+    // the +/-128 MiB branch range, all forward and return branches do, so nothing is
+    // written to the image unless every site can be patched.
+    // The first thunk's `ldr x30, literal` is the farthest from it; its range is +1 MiB.
+    if (lit_off - ((u64)text_off + scan_start) >= 0x8000000ull ||
+        lit_off - (thunk_base + 8ull) >= 0x100000ull) {
+        nupLogf("[svc-patch] dynamic NRO '%s': .text too large for branch thunks\n",
+                tag ? tag : "nro");
+        return ELF_NRO_PATCH_FAILED;
     }
 
     u32 idx = 0;
@@ -526,7 +537,7 @@ u32 elfPatchNroSvcs(u8* nro_buf, u64 nro_size, const char* tag) {
         const u64 here = thunk_base + (u64)idx++ * 24ull;
         const s64 dist = (s64)here - (s64)site;
         if (dist >= 0x8000000ll || dist < -0x8000000ll)
-            continue;
+            return ELF_NRO_PATCH_FAILED;
 
         u32 t[6];
         t[0] = 0xA9BF7BF0u;                                                        // stp x16, x30, [sp, #-16]!
