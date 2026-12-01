@@ -18,7 +18,9 @@
 #define NUPVFS_FLAG_CACHE   (1u << 2) /* Keep RomFS tables cached across launches */
 #define NUPVFS_FLAG_NATIVE       (1u << 3) /* Prefer direct native Loader boot (SetNextPackage) */
 #define NUPVFS_FLAG_CBUTTON      (1u << 4) /* GameChat C button arms/launches HBMenu */
-#define NUPVFS_FLAG_HBMENU_GAMES (1u << 5) /* Auto-list RAW backup games directly in ounce-hbmenu */
+#define NUPVFS_FLAG_HBMENU_GAMES    (1u << 5) /* Auto-list RAW backup games directly in ounce-hbmenu */
+#define NUPVFS_FLAG_SIGPATCH        (1u << 6) /* Patch FS NCA Header1/Header2 sig checks in RAM */
+#define NUPVFS_FLAG_SIGPATCH_ACTIVE (1u << 7) /* Read-only status: both FS sigpatches are active */
 
 // Custom kaiHEN HEN homebrew commands (matched in civ7-fs-kaihen/kaihen protocol.h)
 #ifndef HEN_CMD_SET_NEXT_PACKAGE

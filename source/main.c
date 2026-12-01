@@ -12,6 +12,7 @@
 #include "caps.h"
 #include "diag.h"
 #include "elf_loader.h"
+#include "home_forwarder.h"
 #include "hooks.h"
 #include "log.h"
 #include "native_boot.h"
@@ -1605,6 +1606,7 @@ int main(int argc, char** argv) {
         if (g_entry_count < 0) g_entry_count = 0;
         if (g_entry_count > MAX_NUP_ENTRIES) g_entry_count = MAX_NUP_ENTRIES;
         if (g_cursor < 0 || g_cursor >= g_entry_count) g_cursor = 0;
+        snprintf(status, sizeof(status), "Minus: Add/Remove selected game on Switch 2 HOME menu");
     } else {
         snprintf(status, sizeof(status), "failed to open SD filesystem");
     }
@@ -1644,6 +1646,22 @@ int main(int argc, char** argv) {
         if ((down & HidNpadButton_L) && g_sd_open && g_entry_count > 0 &&
             g_cursor >= 0 && g_cursor < g_entry_count) {
             audit_nup(&g_entries[g_cursor], status, sizeof(status));
+            nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
+            continue;
+        }
+
+        if ((down & HidNpadButton_Minus) && g_sd_open && g_entry_count > 0 &&
+            g_cursor >= 0 && g_cursor < g_entry_count) {
+            const NupEntry* e = &g_entries[g_cursor];
+            if (homeForwarderIsInstalled(&g_sd, e->title_id)) {
+                snprintf(status, sizeof(status), "Removing %s from HOME...", e->label);
+                nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
+                homeForwarderRemove(&g_sd, e->title_id, status, sizeof(status));
+            } else {
+                snprintf(status, sizeof(status), "Adding %s to HOME...", e->label);
+                nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
+                homeForwarderInstall(&g_sd, e, status, sizeof(status));
+            }
             nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
             continue;
         }

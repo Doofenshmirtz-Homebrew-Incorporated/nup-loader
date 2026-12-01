@@ -20,6 +20,8 @@
 #include <switch.h>
 #include <kaihen.h>
 #include <kaihen/plugin.h>
+#include <kaihen.h>
+#include <kaihen/patch.h>
 #include <kaihen/plugin_settings.h>
 
 #include "nupvfs_proto.h"
@@ -84,13 +86,148 @@ void nupLogf(const char* fmt, ...) {
 // --- Settings (exposed live in ounce-hbmenu Settings -> Plugins -> nupvfs) ---
 
 static KaihenPluginSetting g_settings[] = {
-    { "games",   "Show Games in HBMenu", KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
-    { "mods",    "LayeredFS Mods",       KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
-    { "trace",   "Trace Launch",         KaihenPluginSetting_Bool, 0, 0, 1, 1, {0} },
-    { "cache",   "Keep RomFS Cache",     KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
-    { "native",  "Native Loader Boot",   KaihenPluginSetting_Bool, 0, 0, 1, 1, {0} },
-    { "cbutton", "C Button -> HBMenu",   KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
+    { "games",    "Show Games in HBMenu", KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
+    { "mods",     "LayeredFS Mods",       KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
+    { "trace",    "Trace Launch",         KaihenPluginSetting_Bool, 0, 0, 1, 1, {0} },
+    { "cache",    "Keep RomFS Cache",     KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
+    { "native",   "Native Loader Boot",   KaihenPluginSetting_Bool, 0, 0, 1, 1, {0} },
+    { "cbutton",  "C Button -> HBMenu",   KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
+    { "sigpatch", "HOME NCA Sigpatch",    KaihenPluginSetting_Bool, 1, 0, 1, 1, {0} },
 };
+
+// --- FS NCA Header1/Header2 Signature Patch (in-RAM only, reversible via ro:dmnt) ---
+
+static Service g_ro_dmnt = {};
+static OuncehenCodePatch g_sig_patch1 = {};
+static OuncehenCodePatch g_sig_patch2 = {};
+static bool g_sigpatch_active = false;
+
+static void sigpatch_remove(void) {
+    if (serviceIsActive(&g_ro_dmnt)) {
+        if (g_sig_patch1.active)
+            ouncehenRemoveFsCodePatch(&g_ro_dmnt, &g_sig_patch1);
+        if (g_sig_patch2.active)
+            ouncehenRemoveFsCodePatch(&g_ro_dmnt, &g_sig_patch2);
+        serviceClose(&g_ro_dmnt);
+    }
+    memset(&g_sig_patch1, 0, sizeof(g_sig_patch1));
+    memset(&g_sig_patch2, 0, sizeof(g_sig_patch2));
+    g_sigpatch_active = false;
+}
+
+static bool sigpatch_apply(void) {
+    if (g_sigpatch_active)
+        return true;
+
+    // 23.0.1 FS NCA Header1 & Header2 verification branches (patched to NOP 0xD503201F)
+    static const u8 k_pat1[16] = {
+        0xa0, 0x02, 0x00, 0x36, 0xe8, 0xfb, 0x45, 0xb9,
+        0x1f, 0x05, 0x00, 0x71, 0x41, 0x25, 0x00, 0x54
+    };
+    static const u8 k_pat2[16] = {
+        0xfa, 0x34, 0x00, 0x36, 0xe0, 0x03, 0x11, 0x91,
+        0x02, 0x25, 0x80, 0x52, 0xe1, 0x03, 0x1f, 0x2a
+    };
+    static const u8 k_nop[4] = { 0x1f, 0x20, 0x03, 0xd5 };
+
+    Service ro = {}, hen = {};
+    Handle fs_proc = INVALID_HANDLE;
+    Result rc = kaihenGetRoSession(&ro);
+    if (R_SUCCEEDED(rc))
+        rc = kaihenOpenHomebrewSession(&ro, &hen);
+    if (R_SUCCEEDED(rc)) {
+        rc = henGetFilesystemProcess(&hen, &fs_proc);
+        serviceClose(&hen);
+    }
+    if (R_FAILED(rc) || fs_proc == INVALID_HANDLE) {
+        nupLogf("[sigpatch] henGetFilesystemProcess failed: 0x%x\n", rc);
+        return false;
+    }
+
+    rc = ouncehenOpenCodePatchService(&g_ro_dmnt);
+    if (R_FAILED(rc)) {
+        nupLogf("[sigpatch] ouncehenOpenCodePatchService failed: 0x%x\n", rc);
+        svcCloseHandle(fs_proc);
+        return false;
+    }
+
+    u64 text_base = 0, text_size = 0;
+    u64 cursor = 0;
+    for (u32 step = 0; step < 512; step++) {
+        MemoryInfo mi = {};
+        if (R_FAILED(ouncehenQueryFsMemory(&g_ro_dmnt, fs_proc, cursor, &mi)) || !mi.size)
+            break;
+        if (mi.type == MemType_CodeStatic && (mi.perm & Perm_X) && mi.size >= 0x100000ull) {
+            text_base = mi.addr;
+            text_size = mi.size;
+            break;
+        }
+        if (mi.size > UINT64_MAX - mi.addr)
+            break;
+        const u64 next = mi.addr + mi.size;
+        if (next <= cursor)
+            break;
+        cursor = next;
+    }
+
+    if (!text_base || !text_size) {
+        nupLogf("[sigpatch] FS .text region not found\n");
+        svcCloseHandle(fs_proc);
+        sigpatch_remove();
+        return false;
+    }
+
+    const size_t chunk_sz = 0x10000;
+    u8* buf = (u8*)malloc(chunk_sz + 16);
+    if (!buf) {
+        svcCloseHandle(fs_proc);
+        sigpatch_remove();
+        return false;
+    }
+
+    u64 addr1 = 0, addr2 = 0;
+    for (u64 off = 0; off < text_size && (!addr1 || !addr2); off += chunk_sz) {
+        const u64 rem = text_size - off;
+        const size_t n = rem > chunk_sz + 16 ? chunk_sz + 16 : (size_t)rem;
+        if (n < 16) break;
+        if (R_FAILED(ouncehenReadFsCode(&g_ro_dmnt, fs_proc, text_base + off, buf, n)))
+            continue;
+        for (size_t i = 0; i + 16 <= n; i += 4) {
+            if (!addr1 && memcmp(buf + i, k_pat1, 16) == 0)
+                addr1 = text_base + off + i;
+            if (!addr2 && memcmp(buf + i, k_pat2, 16) == 0)
+                addr2 = text_base + off + i;
+        }
+    }
+    free(buf);
+
+    if (!addr1 || !addr2) {
+        nupLogf("[sigpatch] patterns not found in FS .text @ 0x%llx (sz=0x%llx h1=0x%llx h2=0x%llx)\n",
+                (unsigned long long)text_base, (unsigned long long)text_size,
+                (unsigned long long)addr1, (unsigned long long)addr2);
+        svcCloseHandle(fs_proc);
+        sigpatch_remove();
+        return false;
+    }
+
+    Result rc1 = ouncehenInstallFsCodePatch(&g_ro_dmnt, fs_proc, addr1, k_pat1, k_nop, 4, &g_sig_patch1);
+    Result rc2 = R_SUCCEEDED(rc1)
+        ? ouncehenInstallFsCodePatch(&g_ro_dmnt, fs_proc, addr2, k_pat2, k_nop, 4, &g_sig_patch2)
+        : rc1;
+    svcCloseHandle(fs_proc);
+
+    if (R_FAILED(rc1) || R_FAILED(rc2)) {
+        nupLogf("[sigpatch] patch install failed: rc1=0x%x rc2=0x%x\n", rc1, rc2);
+        sigpatch_remove();
+        return false;
+    }
+
+    g_sigpatch_active = true;
+    nupLogf("[sigpatch] ACTIVE: Sig.Header1=+0x%llx Sig.Header2=+0x%llx\n",
+            (unsigned long long)(addr1 - text_base),
+            (unsigned long long)(addr2 - text_base));
+    return true;
+}
 
 static u32 settings_flags(void) {
     u32 f = 0;
@@ -100,6 +237,8 @@ static u32 settings_flags(void) {
     if (g_settings[3].value) f |= NUPVFS_FLAG_CACHE;
     if (g_settings[4].value) f |= NUPVFS_FLAG_NATIVE;
     if (g_settings[5].value) f |= NUPVFS_FLAG_CBUTTON;
+    if (g_settings[6].value) f |= NUPVFS_FLAG_SIGPATCH;
+    if (g_sigpatch_active)   f |= NUPVFS_FLAG_SIGPATCH_ACTIVE;
     return f;
 }
 
@@ -108,13 +247,14 @@ static void settings_save(void) {
         return;
     char buf[256];
     const int n = snprintf(buf, sizeof(buf),
-        "games=%u\nmods=%u\ntrace=%u\ncache=%u\nnative=%u\ncbutton=%u\n",
+        "games=%u\nmods=%u\ntrace=%u\ncache=%u\nnative=%u\ncbutton=%u\nsigpatch=%u\n",
         (unsigned)g_settings[0].value,
         (unsigned)g_settings[1].value,
         (unsigned)g_settings[2].value,
         (unsigned)g_settings[3].value,
         (unsigned)g_settings[4].value,
-        (unsigned)g_settings[5].value);
+        (unsigned)g_settings[5].value,
+        (unsigned)g_settings[6].value);
     if (n <= 0)
         return;
     fsFsDeleteFile(&g_sd, "/kaihen/nupvfs.cfg");
@@ -205,6 +345,12 @@ static Result on_setting_apply(void* ctx, const KaihenPluginSetting* setting) {
     settings_save();
     if (strcmp(setting->key, "cache") == 0 && setting->value == 0)
         clear_all_slots();
+    if (strcmp(setting->key, "sigpatch") == 0) {
+        if (setting->value)
+            sigpatch_apply();
+        else
+            sigpatch_remove();
+    }
     nupLogf("[nupvfs] setting '%s' = %u\n", setting->key, (unsigned)setting->value);
     return 0;
 }
@@ -842,10 +988,13 @@ int main(void) {
         if (R_SUCCEEDED(fsOpenSdCardFileSystem(&g_sd))) {
             g_sd_ready = true;
             settings_load();
-            nupLogf("=== nupvfs.nso started (heap=8MiB games=%u mods=%u trace=%u cache=%u native=%u cbutton=%u) ===\n",
+            if (g_settings[6].value)
+                sigpatch_apply();
+            nupLogf("=== nupvfs.nso started (heap=8MiB games=%u mods=%u trace=%u cache=%u native=%u cbutton=%u sigpatch=%u active=%u) ===\n",
                     (unsigned)g_settings[0].value, (unsigned)g_settings[1].value,
                     (unsigned)g_settings[2].value, (unsigned)g_settings[3].value,
-                    (unsigned)g_settings[4].value, (unsigned)g_settings[5].value);
+                    (unsigned)g_settings[4].value, (unsigned)g_settings[5].value,
+                    (unsigned)g_settings[6].value, g_sigpatch_active ? 1u : 0u);
         }
     }
 
@@ -868,6 +1017,7 @@ int main(void) {
         threadClose(&cbtn_thread);
     }
 
+    sigpatch_remove();
     clear_all_slots();
     mutexLock(&g_srv.sessions_lock);
     for (u32 s = 0; s < MAX_CLIENT_SESSIONS; s++) {

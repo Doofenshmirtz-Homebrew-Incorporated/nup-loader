@@ -14,9 +14,10 @@ BUILD    := build
 ARCH     := $(SWITCH2_CPU) -mtp=soft -fPIE
 
 PORTLIBS_SW2 := $(DEVKITPRO)/portlibs/switch2
+KAIHEN_INC   := $(CURDIR)/../../civ7-fs-kaihen/kaihen/libkaihen/include
 CFLAGS   := -g -Wall -Wextra -O2 -ffunction-sections -fdata-sections \
             $(ARCH) -D__SWITCH__ -D__SWITCH2__ -DNUPVFS_PLUGIN \
-            -I$(CURDIR)/../source -I$(PORTLIBS_SW2)/include -I$(PORTLIBS)/include -I$(LIBNX)/include
+            -I$(CURDIR)/../source -I$(KAIHEN_INC) -I$(PORTLIBS_SW2)/include -I$(PORTLIBS)/include -I$(LIBNX)/include
 
 LDFLAGS  := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(CURDIR)/$(BUILD)/$(TARGET).map
 LIBS     := -lkaihen_plugin -lounce_core
