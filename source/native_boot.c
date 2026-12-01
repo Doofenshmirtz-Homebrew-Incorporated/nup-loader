@@ -246,16 +246,11 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
         t[2]  = 0xF940021Eu | ((page_off / 8u) << 10);                      // ldr x30, [x16, #page_off]
         t[3]  = 0xB500009Eu;                                                // cbnz x30, +16 (to t[7])
         t[4]  = 0xA8C17BF0u;                                                // ldp x16, x30, [sp], #16
-<<<<<<< HEAD
-        t[5]  = 0xD4000001u | (imm << 5);                                   // svc #imm (pre-ctor fallback)
-        t[6]  = 0x14000000u | (u32)((u64)b_ret_fallback & 0x3FFFFFFull);    // b site+4
-=======
         // svc #imm (pre-ctor fallback). Never a kernel debug SVC (the console rule): when imm's low byte,
         // which the kernel may take as the id, is 0x60-0x6d it is `mov w0, #0x4201` (KernelError
         // NotImplemented), as in romfs-subsdk's pass-through table.
         t[5]  = ((imm & 0xFFu) >= 0x60u && (imm & 0xFFu) <= 0x6Du) ? 0x52884020u : (0xD4000001u | (imm << 5));
-        t[6]  = 0x14000000u | (u32)((((s64)(off + 4u) - (s64)(here + 24u)) / 4) & 0x3FFFFFFu); // b site+4
->>>>>>> Keep kernel debug SVCs out of the loader
+        t[6]  = 0x14000000u | (u32)((u64)b_ret_fallback & 0x3FFFFFFull);    // b site+4
         t[7]  = 0x52800010u | (imm << 5);                                   // mov w16, #imm
         t[8]  = 0xD63F03C0u;                                                // blr x30
         t[9]  = 0xA8C17BF0u;                                                // ldp x16, x30, [sp], #16
