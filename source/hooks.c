@@ -24,6 +24,8 @@ static NupRuntimeCapabilities g_caps = {};
 static void (*real_init_libc1)(void) = NULL;
 static void (*real_init_sdk_mod)(void) = NULL;
 static void (*real_nninitStartup)(void) = NULL;
+static void (*real_SetTlsAlloc)(void* (*)(size_t, size_t), void (*)(void*, size_t)) = NULL;
+static bool g_tls_alloc_set = false;
 static bool (*real_MapAliasStack)(const void*, void**, const void*, size_t) = NULL;
 static char** (*real_GetHostArgv)(void) = NULL;
 static void* (*real_NvnBootstrapLoader)(const char*) = NULL;
@@ -71,6 +73,7 @@ void hooksInit(NupArchive* nup, FsFileSystem* sd,
     g_nvn_shader_fail = 0;
     g_nvn_err_logged = 0;
     g_nvn_shader_ver_warned = 0;
+    g_tls_alloc_set = false;
     nupSvcHipcInit(nup, sd, caps, hen_sm_proxy);
 }
 
@@ -200,6 +203,17 @@ static void hook_GetProcessNamePointer(const char** out_name, u64* out_len) {
                            ? g_caps.target_proc_name : fallback;
     if (out_name) *out_name = name;
     if (out_len) *out_len = strlen(name);
+}
+
+static void hook_SetTlsAlloc(void* (*alloc_fn)(size_t, size_t), void (*free_fn)(void*, size_t)) {
+    if (g_tls_alloc_set) {
+        nupLogf("[hooks] skipped duplicate SetMemoryAllocatorForThreadLocal(%p, %p)\n",
+                (void*)alloc_fn, (void*)free_fn);
+        return;
+    }
+    g_tls_alloc_set = true;
+    if (real_SetTlsAlloc)
+        real_SetTlsAlloc(alloc_fn, free_fn);
 }
 
 static void hook_nninitStartup(void) {
@@ -524,6 +538,7 @@ static const HookProviderEntry g_hook_registry[] = {
     PROV_WRAP("_init_libc1", hook_init_libc1, real_init_libc1, HOOK_PROV_SVC, false),
     PROV_WRAP("nninitInitializeSdkModule", hook_init_sdk_mod, real_init_sdk_mod, HOOK_PROV_SVC, false),
     PROV_WRAP("nninitStartup", hook_nninitStartup, real_nninitStartup, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE", hook_SetTlsAlloc, real_SetTlsAlloc, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZNK2nn2os6detail26ThreadManagerImplByHorizon13MapAliasStackEPPvPKvm", hook_MapAliasStack, real_MapAliasStack, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZN2nn2os11GetHostArgvEv", hook_GetHostArgv, real_GetHostArgv, HOOK_PROV_SVC, false),
     { "_ZN2nn4diag6detail21GetProcessNamePointerEPPKcPm", (void*)hook_GetProcessNamePointer, NULL, HOOK_PROV_SVC, true },
