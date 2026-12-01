@@ -1650,6 +1650,34 @@ static void format_save_dir(u64 app_id, u8 save_type, u16 index, u64 sys_id, cha
     }
 }
 
+// fsp-srv commands that open raw NAND storage or write, format, corrupt or
+// wipe it. None of them is virtualized, so they must never reach the real FS.
+static bool is_nand_blocked_fsp_cmd(u32 cmd) {
+    switch (cmd) {
+    case 11u:   // OpenBisFileSystem
+    case 12u:   // OpenBisStorage
+    case 19u:   // FormatSdCardFileSystem
+    case 21u:   // DeleteSaveDataFileSystem
+    case 64u:   // OpenSaveDataInternalStorageFileSystem
+    case 65u:   // UpdateSaveDataMacForDebug
+    case 100u:  // OpenImageDirectoryFileSystem
+    case 101u:  // OpenBaseFileSystem
+    case 102u:  // FormatBaseFileSystem
+    case 110u:  // OpenContentStorageFileSystem
+    case 130u:  // OpenCustomStorageFileSystem
+    case 400u:  // OpenDeviceOperator (EraseMmc, EraseMmcWithRange, ...)
+    case 603u:  // CorruptSaveDataFileSystem
+    case 604u:  // CreatePaddingFile
+    case 605u:  // DeleteAllPaddingFiles
+    case 614u:  // CorruptSaveDataFileSystemBySaveDataSpaceId
+    case 1110u: // CorruptSaveDataFileSystemByOffset
+    case 1300u: // OpenBisWiper
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m, const u8* req_buf,
                                bool with_user_buf, u64 ubuf_sz) {
     ParsedIpc req;
@@ -1684,7 +1712,7 @@ static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m,
     const bool dom = req.is_domain;
 
     // --- Hard NAND write / BIS guards ---
-    if (req.cmd == 11u || req.cmd == 12u || req.cmd == 19u || req.cmd == 21u) {
+    if (is_nand_blocked_fsp_cmd(req.cmd)) {
         nupLogf("[svc-fs] BLOCKED NAND/BIS fsp-srv cmd %u\n", req.cmd);
         write_cmif_reply(m, dom, FS_RC_NAND_BLOCKED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
         regs[0] = 0;
