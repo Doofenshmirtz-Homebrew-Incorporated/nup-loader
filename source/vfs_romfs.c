@@ -42,6 +42,7 @@ typedef struct {
 } RomfsBinHeader;
 
 _Static_assert(sizeof(RomfsBinHeader) == ROMFS_HEADER_SIZE, "RomfsBinHeader size");
+_Static_assert(sizeof(size_t) >= sizeof(u64), "64-bit size_t required");
 
 typedef struct {
     u32 parent_idx;
@@ -98,17 +99,21 @@ typedef struct {
     bool failed;
 } RomfsBuilder;
 
-static u32 align4_u32(u32 v) { return (v + 3u) & ~3u; }
+static u64 align4_u64(u64 v) { return (v + 3ull) & ~3ull; }
 static u64 align16_u64(u64 v) { return (v + 15ull) & ~15ull; }
 
 static u32 next_growth_cap(u32 cap, u32 min_init, u32 need) {
-    u32 ncap = (cap == 0) ? min_init : ((cap >= (4u << 20)) ? (cap + (cap >> 1)) : (cap * 2u));
-    while (ncap < need) {
-        u32 next = (ncap >= (4u << 20)) ? (ncap + (ncap >> 1)) : (ncap * 2u);
-        if (next <= ncap) { ncap = need; break; }
+    u64 ncap = (cap == 0) ? (u64)min_init
+                          : ((cap >= (4u << 20)) ? ((u64)cap + ((u64)cap >> 1)) : ((u64)cap * 2ull));
+    if (ncap > UINT32_MAX)
+        return need;
+    while (ncap < (u64)need) {
+        u64 next = (ncap >= (4ull << 20)) ? (ncap + (ncap >> 1)) : (ncap * 2ull);
+        if (next > UINT32_MAX || next <= ncap)
+            return need;
         ncap = next;
     }
-    return ncap;
+    return (u32)ncap;
 }
 
 static u32 romfs_hash_bucket_count(u32 entries) {
@@ -131,8 +136,14 @@ static u32 romfs_calc_hash(u32 parent_off, const char* name, u32 name_len) {
     return h;
 }
 
-static u32 pool_append(char** pool, u32* used, u32* cap, const char* s, u32 len, u32 max_bytes, bool* failed) {
-    const u32 need = *used + len + 1;
+static u32 pool_append(char** pool, u32* used, u32* cap, const char* s, size_t len, u32 max_bytes, bool* failed) {
+    if (*failed)
+        return 0;
+    if ((len && !s) || len >= (size_t)(UINT32_MAX - *used)) {
+        *failed = true;
+        return 0;
+    }
+    const u32 need = *used + (u32)len + 1u;
     if (max_bytes && need > max_bytes) {
         *failed = true;
         return 0;
@@ -140,14 +151,14 @@ static u32 pool_append(char** pool, u32* used, u32* cap, const char* s, u32 len,
     if (need > *cap) {
         u32 ncap = next_growth_cap(*cap, 4096u, need);
         if (max_bytes && ncap > max_bytes) ncap = max_bytes;
-        char* nb = (char*)realloc(*pool, ncap);
+        char* nb = (char*)realloc(*pool, (size_t)ncap);
         if (!nb) { *failed = true; return 0; }
         *pool = nb;
         *cap = ncap;
     }
     const u32 off = *used;
     if (len) memcpy(*pool + off, s, len);
-    (*pool)[off + len] = '\0';
+    (*pool)[off + (u32)len] = '\0';
     *used = need;
     return off;
 }
@@ -165,6 +176,7 @@ static u32 builder_find_or_add_dir(RomfsBuilder* b, u32 parent_idx, const char* 
 #ifdef NUPVFS_PLUGIN
     if (b->dir_count >= VFS_MAX_DIRS) { b->failed = true; return ROMFS_ENTRY_EMPTY; }
 #endif
+    if (b->dir_count >= ROMFS_ENTRY_EMPTY) { b->failed = true; return ROMFS_ENTRY_EMPTY; }
     if (b->dir_count >= b->dir_cap) {
         const u32 ncap = next_growth_cap(b->dir_cap, 256u, b->dir_count + 1u);
         BuildDir* nd = (BuildDir*)realloc(b->dirs, (size_t)ncap * sizeof(BuildDir));
@@ -172,6 +184,8 @@ static u32 builder_find_or_add_dir(RomfsBuilder* b, u32 parent_idx, const char* 
         b->dirs = nd;
         b->dir_cap = ncap;
     }
+    const u32 name_off = pool_append(&b->name_pool, &b->name_used, &b->name_cap, name, name_len, 0, &b->failed);
+    if (b->failed) return ROMFS_ENTRY_EMPTY;
     const u32 idx = b->dir_count++;
     BuildDir* d = &b->dirs[idx];
     memset(d, 0, sizeof(*d));
@@ -179,7 +193,7 @@ static u32 builder_find_or_add_dir(RomfsBuilder* b, u32 parent_idx, const char* 
     d->first_child_dir = ROMFS_ENTRY_EMPTY;
     d->first_file = ROMFS_ENTRY_EMPTY;
     d->hash_next = ROMFS_ENTRY_EMPTY;
-    d->name_off = pool_append(&b->name_pool, &b->name_used, &b->name_cap, name, name_len, 0, &b->failed);
+    d->name_off = name_off;
     d->name_len = name_len;
     d->next_sibling = b->dirs[parent_idx].first_child_dir;
     b->dirs[parent_idx].first_child_dir = idx;
@@ -218,8 +232,10 @@ static void builder_add_or_replace_file(RomfsBuilder* b, u32 parent_idx,
         for (u32 cur = b->dirs[parent_idx].first_file; cur != ROMFS_ENTRY_EMPTY; cur = b->files[cur].next_sibling) {
             if (b->files[cur].name_len == name_len &&
                 memcmp(b->name_pool + b->files[cur].name_off, name, name_len) == 0) {
-                b->files[cur].sd_path_off = pool_append(&b->path_pool, &b->path_used, &b->path_cap,
-                                                        sd_path, (u32)strlen(sd_path), path_lim, &b->failed);
+                const u32 sd_path_off = pool_append(&b->path_pool, &b->path_used, &b->path_cap,
+                                                    sd_path, strlen(sd_path), path_lim, &b->failed);
+                if (b->failed) return;
+                b->files[cur].sd_path_off = sd_path_off;
                 b->files[cur].size = size;
                 b->layer_replaced++;
                 return;
@@ -229,6 +245,7 @@ static void builder_add_or_replace_file(RomfsBuilder* b, u32 parent_idx,
 #ifdef NUPVFS_PLUGIN
     if (b->file_count >= VFS_MAX_FILES) { b->failed = true; return; }
 #endif
+    if (b->file_count >= ROMFS_ENTRY_EMPTY) { b->failed = true; return; }
     if (b->file_count >= b->file_cap) {
         const u32 ncap = next_growth_cap(b->file_cap, 512u, b->file_count + 1u);
         BuildFile* nf = (BuildFile*)realloc(b->files, (size_t)ncap * sizeof(BuildFile));
@@ -236,15 +253,18 @@ static void builder_add_or_replace_file(RomfsBuilder* b, u32 parent_idx,
         b->files = nf;
         b->file_cap = ncap;
     }
+    const u32 name_off = pool_append(&b->name_pool, &b->name_used, &b->name_cap, name, name_len, 0, &b->failed);
+    const u32 sd_path_off = pool_append(&b->path_pool, &b->path_used, &b->path_cap,
+                                        sd_path, strlen(sd_path), path_lim, &b->failed);
+    if (b->failed) return;
     const u32 idx = b->file_count++;
     BuildFile* f = &b->files[idx];
     memset(f, 0, sizeof(*f));
     f->parent_idx = parent_idx;
     f->hash_next = ROMFS_ENTRY_EMPTY;
-    f->name_off = pool_append(&b->name_pool, &b->name_used, &b->name_cap, name, name_len, 0, &b->failed);
+    f->name_off = name_off;
     f->name_len = name_len;
-    f->sd_path_off = pool_append(&b->path_pool, &b->path_used, &b->path_cap,
-                                 sd_path, (u32)strlen(sd_path), path_lim, &b->failed);
+    f->sd_path_off = sd_path_off;
     f->size = size;
     f->next_sibling = b->dirs[parent_idx].first_file;
     b->dirs[parent_idx].first_file = idx;
@@ -262,7 +282,7 @@ static void walk_sd_tree(RomfsBuilder* b, const char* root_path, bool replace) {
     }
     u32 sp = 0, scap = 256;
     const u32 root_off = pool_append(&b->dir_path_pool, &b->dir_path_used, &b->dir_path_cap,
-                                     root_path, (u32)strlen(root_path), 0, &b->failed);
+                                     root_path, strlen(root_path), 0, &b->failed);
     if (!b->failed) {
         stack[sp++] = (WalkWorkItem){ .dir_idx = 0, .dir_path_off = root_off, .depth = 0 };
     }
@@ -301,6 +321,10 @@ static void walk_sd_tree(RomfsBuilder* b, const char* root_path, bool replace) {
                     if (didx == ROMFS_ENTRY_EMPTY)
                         break;
                     if (sp >= scap) {
+                        if (scap > UINT32_MAX / 2u) {
+                            b->failed = true;
+                            break;
+                        }
                         const u32 ncap = scap * 2u;
                         WalkWorkItem* ns = (WalkWorkItem*)realloc(stack, (size_t)ncap * sizeof(WalkWorkItem));
                         if (!ns) { b->failed = true; break; }
@@ -308,13 +332,17 @@ static void walk_sd_tree(RomfsBuilder* b, const char* root_path, bool replace) {
                         scap = ncap;
                     }
                     const u32 poff = pool_append(&b->dir_path_pool, &b->dir_path_used, &b->dir_path_cap,
-                                                 child_path, (u32)strlen(child_path), 0, &b->failed);
+                                                 child_path, strlen(child_path), 0, &b->failed);
                     if (!b->failed)
                         stack[sp++] = (WalkWorkItem){ .dir_idx = didx, .dir_path_off = poff, .depth = it.depth + 1u };
                 } else {
                     if (replace && nlen > 5 && memcmp(name + nlen - 5, ".stub", 5) == 0) {
                         builder_delete_file(b, it.dir_idx, name, nlen - 5);
                     } else {
+                        if (b->ents[i].file_size < 0) {
+                            b->failed = true;
+                            break;
+                        }
                         builder_add_or_replace_file(b, it.dir_idx, name, nlen, child_path,
                                                     (u64)b->ents[i].file_size, replace);
                     }
@@ -391,20 +419,38 @@ bool vfsRomfsBuildLayered(VfsRomfs* r, FsFileSystem* sd,
     // 1. Assign table offsets for directories and files
     u32 dir_table_sz = 0;
     for (u32 i = 0; i < b.dir_count; i++) {
+        const u64 entry_sz = (u64)ROMFS_DIR_HDR_SZ + align4_u64(b.dirs[i].name_len);
+        if (entry_sz > (u64)(ROMFS_ENTRY_EMPTY - dir_table_sz)) {
+            b.failed = true;
+            break;
+        }
         b.dirs[i].table_off = dir_table_sz;
-        dir_table_sz += ROMFS_DIR_HDR_SZ + align4_u32(b.dirs[i].name_len);
+        dir_table_sz += (u32)entry_sz;
     }
     u32 file_table_sz = 0;
     u32 active_files = 0;
     u64 data_cursor = 0;
-    for (u32 i = 0; i < b.file_count; i++) {
+    for (u32 i = 0; i < b.file_count && !b.failed; i++) {
         if (b.files[i].deleted)
             continue;
+        const u64 entry_sz = (u64)ROMFS_FILE_HDR_SZ + align4_u64(b.files[i].name_len);
+        if (entry_sz > (u64)(ROMFS_ENTRY_EMPTY - file_table_sz) ||
+            b.files[i].size > (UINT64_MAX - 15ull) - data_cursor) {
+            b.failed = true;
+            break;
+        }
         b.files[i].table_off = file_table_sz;
-        file_table_sz += ROMFS_FILE_HDR_SZ + align4_u32(b.files[i].name_len);
+        file_table_sz += (u32)entry_sz;
         b.files[i].data_off = data_cursor;
         data_cursor = align16_u64(data_cursor + b.files[i].size);
         active_files++;
+    }
+    if (b.failed) {
+        free(b.dirs);
+        free(b.files);
+        free(b.name_pool);
+        free(b.path_pool);
+        return false;
     }
 
     const u32 dir_buckets = romfs_hash_bucket_count(b.dir_count);
@@ -416,6 +462,15 @@ bool vfsRomfsBuildLayered(VfsRomfs* r, FsFileSystem* sd,
     const u64 file_hash_sz = (u64)file_buckets * 4ull;
     const u64 file_table_off = file_hash_off + file_hash_sz;
     const u64 file_data_off = align16_u64(file_table_off + file_table_sz);
+
+    if (file_data_off > (u64)INT64_MAX ||
+        data_cursor > (u64)INT64_MAX - file_data_off) {
+        free(b.dirs);
+        free(b.files);
+        free(b.name_pool);
+        free(b.path_pool);
+        return false;
+    }
 
     u8* meta = (u8*)calloc(1, (size_t)file_data_off);
     VfsRomfsSpan* spans = active_files ? (VfsRomfsSpan*)malloc((size_t)active_files * sizeof(VfsRomfsSpan)) : NULL;
