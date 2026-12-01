@@ -112,29 +112,42 @@ static void hook_init_sdk_mod(void) {
 static bool hook_MapAliasStack(const void* self, void** out_stack, const void* stack, size_t stack_sz) {
     const bool ok = real_MapAliasStack ? real_MapAliasStack(self, out_stack, stack, stack_sz) : false;
     if (!ok) {
+        const u64 sz = (u64)stack_sz;
+        if (!out_stack || !stack || sz == 0 || sz > UINT64_MAX - 0x20000ULL)
+            return false;
         u64 sr_addr = 0, sr_sz = 0;
-        svcGetInfo(&sr_addr, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);
-        svcGetInfo(&sr_sz, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);
+        if (R_FAILED(svcGetInfo(&sr_addr, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0)) ||
+            R_FAILED(svcGetInfo(&sr_sz, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0)) ||
+            !sr_addr || !sr_sz || sr_sz > UINT64_MAX - sr_addr)
+            return false;
         u64 cur = sr_addr;
         const u64 end = sr_addr + sr_sz;
+        const u64 min_span = sz + 0x20000ULL;
         for (int i = 0; i < 64 && cur < end; i++) {
             MemoryInfo mi = {};
             u32 pi = 0;
-            if (R_FAILED(svcQueryMemory(&mi, &pi, cur)) || !mi.size)
+            if (R_FAILED(svcQueryMemory(&mi, &pi, cur)) || !mi.size || cur < mi.addr)
                 break;
-            u64 lo = mi.addr < sr_addr ? sr_addr : mi.addr;
-            u64 hi = (mi.addr + mi.size) > end ? end : (mi.addr + mi.size);
-            if (mi.type == MemType_Unmapped && hi > lo && (hi - lo) >= stack_sz + 0x20000) {
+            if (cur - mi.addr >= mi.size)
+                break;
+            const bool wraps = mi.size > UINT64_MAX - mi.addr;
+            const u64 mi_end = wraps ? end : (mi.addr + mi.size);
+            const u64 lo = mi.addr < sr_addr ? sr_addr : mi.addr;
+            const u64 hi = mi_end > end ? end : mi_end;
+            if (mi.type == MemType_Unmapped && hi > lo && (hi - lo) >= min_span &&
+                lo <= UINT64_MAX - 0x1ffffULL) {
                 const u64 probe_dst = (lo + 0x10000ULL + 0xffffULL) & ~0xffffULL;
-                if (probe_dst >= sr_addr && probe_dst + stack_sz <= end &&
+                if (probe_dst >= lo && probe_dst <= hi && sz <= hi - probe_dst &&
                     R_SUCCEEDED(svcMapMemory((void*)(uintptr_t)probe_dst, (void*)(uintptr_t)stack, stack_sz))) {
-                    if (out_stack) *out_stack = (void*)(uintptr_t)probe_dst;
+                    *out_stack = (void*)(uintptr_t)probe_dst;
                     nupLogf("[os] recovered MapAliasStack dst=0x%llx sz=0x%zx\n",
                             (unsigned long long)probe_dst, stack_sz);
                     return true;
                 }
             }
-            cur = mi.addr + mi.size;
+            if (wraps || mi_end >= end)
+                break;
+            cur = mi_end;
         }
     }
     return ok;
