@@ -52,9 +52,10 @@ static u64 read_donor_cfg(FsFileSystem* sd, bool want_sw1) {
         return 0;
     char buf[512] = {};
     u64 got = 0;
-    nupRawFileRead(&f, 0, buf, sizeof(buf) - 1, &got);
+    const Result rrc = nupRawFileRead(&f, 0, buf, sizeof(buf) - 1, &got);
     serviceClose(&f.s);
-    if (!got) return 0;
+    if (R_FAILED(rrc) || got == 0 || got >= sizeof(buf)) return 0;
+    buf[got] = '\0';
 
     const char* key = want_sw1 ? "sw1=" : "sw2=";
     char* line = buf;
@@ -73,36 +74,83 @@ static u64 read_donor_cfg(FsFileSystem* sd, bool want_sw1) {
     return 0;
 }
 
-static bool ncm_db_key_has_sw2_program(NcmContentMetaDatabase* db, const NcmContentMetaKey* key) {
-    u8 plat = 0;
-    if (R_SUCCEEDED(ncmContentMetaDatabaseGetPlatform(db, &plat, key)) && plat != 0)
-        return true;
-    NcmContentInfo infos[16] = {};
-    s32 written = 0;
-    if (R_SUCCEEDED(ncmContentMetaDatabaseListContentInfo(db, &written, infos, 16, key, 0))) {
-        for (s32 i = 0; i < written; i++) {
-            if (infos[i].content_type == NcmContentType_Program && infos[i].id_offset > 0)
-                return true;
-        }
-    }
-    return false;
+#define NCM_MODULE_ID 5u
+#define SF_MODULE_ID 10u
+#define NCM_RC_CONTENT_META_NOT_FOUND MAKERESULT(NCM_MODULE_ID, 7)
+
+static bool ncm_get_platform_is_unsupported(Result rc) {
+    return rc == MAKERESULT(Module_Libnx, LibnxError_IncompatSysVer) ||
+           rc == MAKERESULT(NCM_MODULE_ID, 190) ||
+           rc == MAKERESULT(SF_MODULE_ID, 1) ||
+           rc == MAKERESULT(SF_MODULE_ID, 221);
 }
 
-static bool ncm_title_has_sw2_upgrade(u64 app_id, NcmContentMetaDatabase* dbs, const bool* db_ok, int db_cnt) {
+static int ncm_db_key_has_sw2_program(NcmContentMetaDatabase* db, const NcmContentMetaKey* key) {
+    if (!db || !key) return -1;
+    u8 plat = 0;
+    const Result prc = ncmContentMetaDatabaseGetPlatform(db, &plat, key);
+    bool indeterminate = false;
+    if (R_SUCCEEDED(prc)) {
+        if (plat != 0)
+            return 1;
+    } else if (!ncm_get_platform_is_unsupported(prc)) {
+        indeterminate = true;
+    }
+    NcmContentInfo infos[16] = {};
+    const s32 max_infos = (s32)(sizeof(infos) / sizeof(infos[0]));
+    s32 start_index = 0;
+    for (int page = 0; page < 64; page++) {
+        s32 written = 0;
+        if (R_FAILED(ncmContentMetaDatabaseListContentInfo(db, &written, infos, max_infos, key, start_index)) ||
+            written < 0 || written > max_infos)
+            return -1;
+        for (s32 i = 0; i < written; i++) {
+            if (infos[i].content_type == NcmContentType_Program && infos[i].id_offset > 0)
+                return 1;
+        }
+        if (written < max_infos)
+            return indeterminate ? -1 : 0;
+        if (start_index > INT32_MAX - written)
+            return -1;
+        start_index += written;
+    }
+    return -1;
+}
+
+static bool ncm_db_open_is_absent(Result rc) {
+    if (R_MODULE(rc) != NCM_MODULE_ID)
+        return false;
+    const u32 desc = R_DESCRIPTION(rc);
+    return desc == 12u || (desc >= 260u && desc <= 268u);
+}
+
+static int ncm_title_has_sw2_upgrade(u64 app_id, NcmContentMetaDatabase* dbs, const Result* db_rc, int db_cnt) {
+    if (!dbs || !db_rc || db_cnt <= 0) return -1;
     const u64 patch_id = app_id | 0x800ULL;
+    bool indeterminate = false;
     for (int d = 0; d < db_cnt; d++) {
-        if (!db_ok[d]) continue;
+        if (R_FAILED(db_rc[d])) {
+            if (!ncm_db_open_is_absent(db_rc[d]))
+                indeterminate = true;
+            continue;
+        }
         NcmContentMetaKey pkey = {};
-        if (R_SUCCEEDED(ncmContentMetaDatabaseGetLatestContentMetaKey(&dbs[d], &pkey, patch_id))) {
-            if (ncm_db_key_has_sw2_program(&dbs[d], &pkey))
-                return true;
+        const Result rc = ncmContentMetaDatabaseGetLatestContentMetaKey(&dbs[d], &pkey, patch_id);
+        if (R_SUCCEEDED(rc)) {
+            const int st = ncm_db_key_has_sw2_program(&dbs[d], &pkey);
+            if (st > 0)
+                return 1;
+            if (st < 0)
+                indeterminate = true;
+        } else if (rc != NCM_RC_CONTENT_META_NOT_FOUND) {
+            indeterminate = true;
         }
     }
-    return false;
+    return indeterminate ? -1 : 0;
 }
 
 static u32 read_pfs0_npdm_sysres(FsFileSystem* sd, const char* path) {
-    if (!sd || !path) return 0;
+    if (!sd || !path || !path[0] || strnlen(path, FS_MAX_PATH) >= FS_MAX_PATH) return 0;
     FsFile f = {};
     if (R_FAILED(nupRawFsOpenFile(sd, path, FsOpenMode_Read, &f)))
         return 0;
@@ -115,7 +163,8 @@ static u32 read_pfs0_npdm_sysres(FsFileSystem* sd, const char* path) {
         memcpy(&count, hdr + 4, 4);
         memcpy(&str_sz, hdr + 8, 4);
         if (count >= 1 && count <= 32 && str_sz > 0 && str_sz <= 0x400) {
-            const u64 data_base = 0x10ULL + (u64)count * 24ULL + str_sz;
+            const u64 str_base = 0x10ULL + (u64)count * 24ULL;
+            const u64 data_base = str_base + str_sz;
             u8 meta[0x20] = {};
             for (u32 i = 0; i < count; i++) {
                 u8 ent[24] = {};
@@ -130,9 +179,12 @@ static u32 read_pfs0_npdm_sysres(FsFileSystem* sd, const char* path) {
                 char name[32] = {};
                 u64 nlen = str_sz - noff;
                 if (nlen > sizeof(name) - 1) nlen = sizeof(name) - 1;
-                if (R_SUCCEEDED(fsFileRead(&f, (s64)(0x10ULL + (u64)count * 24ULL + noff), name, nlen, FsReadOption_None, &got)) &&
+                if (R_SUCCEEDED(fsFileRead(&f, (s64)(str_base + noff), name, nlen, FsReadOption_None, &got)) &&
+                    got == nlen && memchr(name, '\0', got) != NULL &&
                     strcmp(name, "main.npdm") == 0) {
-                    if (R_SUCCEEDED(fsFileRead(&f, (s64)(data_base + foff), meta, sizeof(meta), FsReadOption_None, &got)) &&
+                    if (foff <= (u64)INT64_MAX - data_base &&
+                        sizeof(meta) <= (u64)INT64_MAX - (data_base + foff) &&
+                        R_SUCCEEDED(fsFileRead(&f, (s64)(data_base + foff), meta, sizeof(meta), FsReadOption_None, &got)) &&
                         got == sizeof(meta) && memcmp(meta, "META", 4) == 0) {
                         memcpy(&sysres, meta + 0x14, 4);
                     }
@@ -146,11 +198,17 @@ static u32 read_pfs0_npdm_sysres(FsFileSystem* sd, const char* path) {
 }
 
 static u32 read_target_sysres(FsFileSystem* sd, const NupEntry* entry) {
-    if (!sd || !entry || !entry->path[0]) return 0;
+    if (!sd || !entry) return 0;
+    const size_t base_len = strnlen(entry->path, sizeof(entry->path));
+    if (base_len == 0 || base_len >= sizeof(entry->path)) return 0;
     static const char* const suffixes[2] = { "/game/exefs/main.npdm", "/exefs/main.npdm" };
     for (int i = 0; i < 2; i++) {
-        char p[0x320];
-        snprintf(p, sizeof(p), "%s%s", entry->path, suffixes[i]);
+        const size_t suf_len = strlen(suffixes[i]);
+        if (suf_len >= FS_MAX_PATH || base_len >= FS_MAX_PATH - suf_len)
+            continue;
+        char p[FS_MAX_PATH];
+        memcpy(p, entry->path, base_len);
+        memcpy(p + base_len, suffixes[i], suf_len + 1);
         FsFile f = {};
         if (R_SUCCEEDED(nupRawFsOpenFile(sd, p, FsOpenMode_Read, &f))) {
             u8 meta[0x20] = {};
@@ -247,29 +305,34 @@ static u64 find_matching_donor(FsFileSystem* sd, Handle hen_sm, bool want_sw1, u
         NcmStorageId_GameCard,
     };
     NcmContentMetaDatabase dbs[3] = {};
+    Result db_rc[3] = {};
     bool db_ok[3] = {};
-    for (int s = 0; s < 3; s++)
-        db_ok[s] = R_SUCCEEDED(ncmOpenContentMetaDatabase(&dbs[s], storages[s]));
+    for (int s = 0; s < 3; s++) {
+        db_rc[s] = ncmOpenContentMetaDatabase(&dbs[s], storages[s]);
+        db_ok[s] = R_SUCCEEDED(db_rc[s]);
+    }
 
     u64 chosen = 0;
     u32 best_sysres = 0;
     bool best_has_s1_nsp = false;
     u64 fallback = 0;
     NcmContentMetaKey keys[64];
+    const s32 max_keys = (s32)(sizeof(keys) / sizeof(keys[0]));
 
     if (want_sw1) {
         for (int s = 0; s < 3; s++) {
             if (!db_ok[s]) continue;
             s32 total = 0, written = 0;
-            if (R_FAILED(ncmContentMetaDatabaseList(&dbs[s], &total, &written, keys, 64,
+            if (R_FAILED(ncmContentMetaDatabaseList(&dbs[s], &total, &written, keys, max_keys,
                     NcmContentMetaType_Application, 0,
                     0x0100000000010000ULL, 0x01FFFFFFFFFFFFFFULL,
-                    NcmContentInstallType_Full)))
+                    NcmContentInstallType_Full)) ||
+                written <= 0 || written > max_keys)
                 continue;
             for (s32 i = 0; i < written; i++) {
                 // Skip Switch 2 Edition titles (launching them boots 0400... program1)
-                if (ncm_db_key_has_sw2_program(&dbs[s], &keys[i]) ||
-                    ncm_title_has_sw2_upgrade(keys[i].id, dbs, db_ok, 3))
+                if (ncm_db_key_has_sw2_program(&dbs[s], &keys[i]) != 0 ||
+                    ncm_title_has_sw2_upgrade(keys[i].id, dbs, db_rc, 3) != 0)
                     continue;
                 if (!fallback)
                     fallback = keys[i].id;
@@ -303,10 +366,11 @@ static u64 find_matching_donor(FsFileSystem* sd, Handle hen_sm, bool want_sw1, u
         for (int s = 0; s < 3; s++) {
             if (!db_ok[s]) continue;
             s32 total = 0, written = 0;
-            if (R_FAILED(ncmContentMetaDatabaseList(&dbs[s], &total, &written, keys, 64,
+            if (R_FAILED(ncmContentMetaDatabaseList(&dbs[s], &total, &written, keys, max_keys,
                     NcmContentMetaType_Application, 0,
                     0x0400000000010000ULL, 0x04FFFFFFFFFFFFFFULL,
-                    NcmContentInstallType_Full)))
+                    NcmContentInstallType_Full)) ||
+                written <= 0 || written > max_keys)
                 continue;
             for (s32 i = 0; i < written; i++) {
                 const u32 sr = query_title_sysres(sd, ldr_root, keys[i].id, (u8)storages[s], 1);
@@ -320,14 +384,15 @@ static u64 find_matching_donor(FsFileSystem* sd, Handle hen_sm, bool want_sw1, u
         for (int s = 0; s < 3 && !chosen && !fallback; s++) {
             if (!db_ok[s]) continue;
             s32 total = 0, written = 0;
-            if (R_FAILED(ncmContentMetaDatabaseList(&dbs[s], &total, &written, keys, 64,
+            if (R_FAILED(ncmContentMetaDatabaseList(&dbs[s], &total, &written, keys, max_keys,
                     NcmContentMetaType_Application, 0,
                     0x0100000000010000ULL, 0x01FFFFFFFFFFFFFFULL,
-                    NcmContentInstallType_Full)))
+                    NcmContentInstallType_Full)) ||
+                written <= 0 || written > max_keys)
                 continue;
             for (s32 i = 0; i < written; i++) {
-                if (ncm_db_key_has_sw2_program(&dbs[s], &keys[i]) ||
-                    ncm_title_has_sw2_upgrade(keys[i].id, dbs, db_ok, 3)) {
+                if (ncm_db_key_has_sw2_program(&dbs[s], &keys[i]) > 0 ||
+                    ncm_title_has_sw2_upgrade(keys[i].id, dbs, db_rc, 3) > 0) {
                     fallback = keys[i].id;
                     break;
                 }
@@ -348,6 +413,8 @@ static Result try_auto_donor_pivot(FsFileSystem* sd, Handle hen_sm,
                                    const NupEntry* entry, bool trace_mode,
                                    bool want_sw1, bool native_boot,
                                    bool headless, char* out_msg, size_t out_msg_sz) {
+    if (!sd || !entry)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     u64 host_tid = 0;
     svcGetInfo(&host_tid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
     const u32 target_sysres = read_target_sysres(sd, entry);
@@ -449,42 +516,122 @@ static void log_host_process_info(void) {
 
 static void shrink_libnx_heap_for_game(void) {
     u64 heap_base = 0, heap_region_sz = 0, tot_before = 0, used_before = 0;
-    svcGetInfo(&heap_base, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
-    svcGetInfo(&heap_region_sz, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
+    const Result r_hb = svcGetInfo(&heap_base, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
+    const Result r_hs = svcGetInfo(&heap_region_sz, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&tot_before, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&used_before, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
 
+    if (R_FAILED(r_hb) || R_FAILED(r_hs) || !heap_base || !heap_region_sz ||
+        heap_region_sz > UINT64_MAX - heap_base) {
+        nupLogf("[5/6] heap shrink skipped: invalid heap region (rc=0x%x/0x%x base=0x%llx sz=0x%llx)\n",
+                r_hb, r_hs, (unsigned long long)heap_base, (unsigned long long)heap_region_sz);
+        return;
+    }
+    const u64 heap_limit = heap_base + heap_region_sz;
+
     u64 high = heap_base;
     const u64 romfs_hi = nupSvcHipcMaxHeapAddr();
+    if (romfs_hi > heap_limit) {
+        nupLogf("[5/6] heap shrink skipped: romfs_hi=0x%llx exceeds heap_limit=0x%llx\n",
+                (unsigned long long)romfs_hi, (unsigned long long)heap_limit);
+        return;
+    }
     if (romfs_hi > high) high = romfs_hi;
+
+    if (g_mods.count > MAX_LOADED_MODULES) {
+        nupLogf("[5/6] heap shrink skipped: invalid module count %u\n", g_mods.count);
+        return;
+    }
     for (u32 i = 0; i < g_mods.count; i++) {
         if (g_mods.mods[i].src_buf) {
+            const u64 base = (u64)(uintptr_t)g_mods.mods[i].src_buf;
             const u64 sz = g_mods.mods[i].src_size ? g_mods.mods[i].src_size : g_mods.mods[i].total_size;
-            const u64 e = (u64)(uintptr_t)g_mods.mods[i].src_buf + sz;
-            if (e > high) high = e;
+            if (sz > UINT64_MAX - base) {
+                nupLogf("[5/6] heap shrink skipped: mod[%u] src_buf range wrap\n", i);
+                return;
+            }
+            const u64 e = base + sz;
+            if (base >= heap_base && base < heap_limit) {
+                if (e > heap_limit) {
+                    nupLogf("[5/6] heap shrink skipped: mod[%u] src_buf exceeds heap_limit\n", i);
+                    return;
+                }
+                if (e > high) high = e;
+            }
         }
         if (g_mods.mods[i].bss_buf) {
+            const u64 base = (u64)(uintptr_t)g_mods.mods[i].bss_buf;
             const u64 sz = g_mods.mods[i].bss_size ? g_mods.mods[i].bss_size : g_mods.mods[i].total_size;
-            const u64 e = (u64)(uintptr_t)g_mods.mods[i].bss_buf + sz;
-            if (e > high) high = e;
+            if (sz > UINT64_MAX - base) {
+                nupLogf("[5/6] heap shrink skipped: mod[%u] bss_buf range wrap\n", i);
+                return;
+            }
+            const u64 e = base + sz;
+            if (base >= heap_base && base < heap_limit) {
+                if (e > heap_limit) {
+                    nupLogf("[5/6] heap shrink skipped: mod[%u] bss_buf exceeds heap_limit\n", i);
+                    return;
+                }
+                if (e > high) high = e;
+            }
         }
     }
     u64 cursor = heap_base;
-    const u64 heap_limit = heap_base + heap_region_sz;
+    bool reached_end = false;
     for (int i = 0; i < 256 && cursor < heap_limit; i++) {
         MemoryInfo mi = {};
         u32 pi = 0;
-        if (R_FAILED(svcQueryMemory(&mi, &pi, cursor)) || !mi.size)
+        if (R_FAILED(svcQueryMemory(&mi, &pi, cursor)) || !mi.size ||
+            cursor < mi.addr || cursor - mi.addr >= mi.size) {
+            nupLogf("[5/6] heap shrink skipped: svcQueryMemory anomaly at 0x%llx\n",
+                    (unsigned long long)cursor);
+            return;
+        }
+        if (mi.type == MemType_Unmapped) {
+            reached_end = true;
             break;
-        if (mi.type == MemType_Unmapped)
+        }
+        if (mi.size > UINT64_MAX - mi.addr) {
+            nupLogf("[5/6] heap shrink skipped: mapped region wrap at 0x%llx\n",
+                    (unsigned long long)mi.addr);
+            return;
+        }
+        const u64 region_end = mi.addr + mi.size;
+        const u64 clamped_end = region_end > heap_limit ? heap_limit : region_end;
+        if (mi.type != MemType_Heap && clamped_end > high)
+            high = clamped_end;
+        if (clamped_end <= cursor) {
+            nupLogf("[5/6] heap shrink skipped: non-advancing cursor at 0x%llx\n",
+                    (unsigned long long)cursor);
+            return;
+        }
+        if (clamped_end >= heap_limit) {
+            reached_end = true;
             break;
-        if (mi.type != MemType_Heap && mi.addr + mi.size > high)
-            high = mi.addr + mi.size;
-        cursor = mi.addr + mi.size;
+        }
+        cursor = clamped_end;
+    }
+    if (!reached_end && cursor < heap_limit) {
+        nupLogf("[5/6] heap shrink skipped: heap region scan incomplete at 0x%llx\n",
+                (unsigned long long)cursor);
+        return;
     }
     u64 keep = 0x10000000ull;
-    if (high > heap_base)
-        keep = ((high - heap_base) + 0x400000ull + 0x1fffffull) & ~0x1fffffull;
+    if (high > heap_base) {
+        const u64 used_span = high - heap_base;
+        const u64 pad = 0x400000ull + 0x1fffffull;
+        if (used_span > UINT64_MAX - pad) {
+            nupLogf("[5/6] heap shrink skipped: keep size wrap (span=0x%llx)\n",
+                    (unsigned long long)used_span);
+            return;
+        }
+        keep = (used_span + pad) & ~0x1fffffull;
+    }
+    if (keep > heap_region_sz || keep > (u64)SIZE_MAX) {
+        nupLogf("[5/6] heap shrink skipped: keep=0x%llx exceeds heap_region_sz=0x%llx\n",
+                (unsigned long long)keep, (unsigned long long)heap_region_sz);
+        return;
+    }
     void* shrunk_base = NULL;
     const Result shrink_rc = svcSetHeapSize(&shrunk_base, (size_t)keep);
     if (R_SUCCEEDED(shrink_rc))
@@ -499,6 +646,8 @@ static void shrink_libnx_heap_for_game(void) {
 }
 
 static Result audit_nup(const NupEntry* entry, char* out_status, size_t out_status_sz) {
+    if (!entry)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     consoleClear();
     printf("  Static Audit: %s\n", entry->label);
     printf("  Title ID: %016llx\n\n", (unsigned long long)entry->title_id);
@@ -516,14 +665,16 @@ static Result audit_nup(const NupEntry* entry, char* out_status, size_t out_stat
     if (!nupProbeRaw(&g_sd, entry->path, NULL, exefs, &exefs_count)) {
         nupLogf("[!] nupProbeRaw failed\n");
         nupLogClose();
-        snprintf(out_status, out_status_sz, "audit failed: probe raw");
+        if (out_status && out_status_sz)
+            snprintf(out_status, out_status_sz, "audit failed: probe raw");
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
     Result rc = nupOpenRaw(&g_nup, &g_sd, entry->path);
     if (R_FAILED(rc)) {
         nupLogf("[!] open failed: 0x%x\n", rc);
         nupLogClose();
-        snprintf(out_status, out_status_sz, "audit open failed: 0x%x", rc);
+        if (out_status && out_status_sz)
+            snprintf(out_status, out_status_sz, "audit open failed: 0x%x", rc);
         return rc;
     }
 
@@ -535,7 +686,8 @@ static Result audit_nup(const NupEntry* entry, char* out_status, size_t out_stat
         nupLogf("[!] elfLoadNupModulesForAudit failed: 0x%x\n", rc);
         nupClose(&g_nup);
         nupLogClose();
-        snprintf(out_status, out_status_sz, "audit read NSO failed: 0x%x", rc);
+        if (out_status && out_status_sz)
+            snprintf(out_status, out_status_sz, "audit read NSO failed: 0x%x", rc);
         return rc;
     }
 
@@ -554,16 +706,20 @@ static Result audit_nup(const NupEntry* entry, char* out_status, size_t out_stat
     nupClose(&g_nup);
     nupLogClose();
 
-    snprintf(out_status, out_status_sz,
-             "Audit -> %s (m=%u %s unres=%u tr=%u/%u stk=%s vam=%s)",
-             audit_path, sum.module_count, sum.entry_kind,
-             sum.unresolved_count, sum.trace_need_tramp, NUP_TRACE_MAX_SLOTS,
-             caps.platform_stack_match ? "OK" : "MISMATCH",
-             caps.vam_capable ? "ON" : "OFF");
+    if (out_status && out_status_sz) {
+        snprintf(out_status, out_status_sz,
+                 "Audit -> %s (m=%u %s unres=%u tr=%u/%u stk=%s vam=%s)",
+                 audit_path, sum.module_count, sum.entry_kind,
+                 sum.unresolved_count, sum.trace_need_tramp, NUP_TRACE_MAX_SLOTS,
+                 caps.platform_stack_match ? "OK" : "MISMATCH",
+                 caps.vam_capable ? "ON" : "OFF");
+    }
     return 0;
 }
 
 static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) {
+    if (!entry)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     Handle hen_sm = INVALID_HANDLE;
     Handle vfs_h = INVALID_HANDLE;
     NupVfsInfo vfs_info = {};
@@ -843,12 +999,14 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     // state (pin count at 0x100, thread handle at 0x110).
     {
         u8* tls = (u8*)armGetTls();
-        nupLogf("[5/6] main TLS kernel=[0x%llx, 0x%llx, 0x%llx, 0x%llx] clearing [0x120..0x200)\n",
-                (unsigned long long)*(const u64*)(tls + 0x100),
-                (unsigned long long)*(const u64*)(tls + 0x108),
-                (unsigned long long)*(const u64*)(tls + 0x110),
-                (unsigned long long)*(const u64*)(tls + 0x118));
-        memset(tls + 0x120, 0, 0xE0);
+        if (tls) {
+            nupLogf("[5/6] main TLS kernel=[0x%llx, 0x%llx, 0x%llx, 0x%llx] clearing [0x120..0x200)\n",
+                    (unsigned long long)*(const u64*)(tls + 0x100),
+                    (unsigned long long)*(const u64*)(tls + 0x108),
+                    (unsigned long long)*(const u64*)(tls + 0x110),
+                    (unsigned long long)*(const u64*)(tls + 0x118));
+            memset(tls + 0x120, 0, 0xE0);
+        }
     }
 
     const Handle main_thread = envGetMainThreadHandle();
@@ -941,7 +1099,9 @@ int main(int argc, char** argv) {
     char status[0x100] = {};
     if (g_sd_open) {
         nupUiScanAll(&g_sd, g_entries, &g_entry_count, g_skip_note, sizeof(g_skip_note));
-        if (g_cursor >= g_entry_count) g_cursor = 0;
+        if (g_entry_count < 0) g_entry_count = 0;
+        if (g_entry_count > MAX_NUP_ENTRIES) g_entry_count = MAX_NUP_ENTRIES;
+        if (g_cursor < 0 || g_cursor >= g_entry_count) g_cursor = 0;
     } else {
         snprintf(status, sizeof(status), "failed to open SD filesystem");
     }
@@ -965,20 +1125,28 @@ int main(int argc, char** argv) {
         }
 
         if (down & HidNpadButton_X) {
-            nupUiScanAll(&g_sd, g_entries, &g_entry_count, g_skip_note, sizeof(g_skip_note));
-            if (g_cursor >= g_entry_count) g_cursor = 0;
-            snprintf(status, sizeof(status), "rescanned (%d found)", g_entry_count);
+            if (g_sd_open) {
+                nupUiScanAll(&g_sd, g_entries, &g_entry_count, g_skip_note, sizeof(g_skip_note));
+                if (g_entry_count < 0) g_entry_count = 0;
+                if (g_entry_count > MAX_NUP_ENTRIES) g_entry_count = MAX_NUP_ENTRIES;
+                if (g_cursor < 0 || g_cursor >= g_entry_count) g_cursor = 0;
+                snprintf(status, sizeof(status), "rescanned (%d found)", g_entry_count);
+            } else {
+                snprintf(status, sizeof(status), "SD filesystem not open");
+            }
             nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
             continue;
         }
 
-        if ((down & HidNpadButton_L) && g_entry_count > 0) {
+        if ((down & HidNpadButton_L) && g_sd_open && g_entry_count > 0 &&
+            g_cursor >= 0 && g_cursor < g_entry_count) {
             audit_nup(&g_entries[g_cursor], status, sizeof(status));
             nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
             continue;
         }
 
-        if ((down & HidNpadButton_R) && g_entry_count > 0) {
+        if ((down & HidNpadButton_R) && g_sd_open && g_entry_count > 0 &&
+            g_cursor >= 0 && g_cursor < g_entry_count) {
             snprintf(status, sizeof(status), "Packing /kaihen/bin/game/next.nsp for Native Loader Boot...");
             nupUiDrawMenu(g_entries, g_entry_count, g_cursor, status, g_skip_note);
             if (R_SUCCEEDED(nupArmNativeLoaderBoot(&g_sd, &g_entries[g_cursor], status, sizeof(status)))) {
@@ -1001,7 +1169,8 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        if ((down & (HidNpadButton_A | HidNpadButton_Y)) && g_entry_count > 0) {
+        if ((down & (HidNpadButton_A | HidNpadButton_Y)) && g_sd_open && g_entry_count > 0 &&
+            g_cursor >= 0 && g_cursor < g_entry_count) {
             const bool trace_mode = (down & HidNpadButton_Y) != 0;
             const Result rc = launch_nup(&g_entries[g_cursor], false, trace_mode);
             if (R_FAILED(rc)) {
