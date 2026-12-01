@@ -101,6 +101,7 @@ static Service g_ro_dmnt = {};
 static OuncehenCodePatch g_sig_patch1 = {};
 static OuncehenCodePatch g_sig_patch2 = {};
 static bool g_sigpatch_active = false;
+static Result open_hen_from_plugin(Service* out_hen);
 
 static void sigpatch_remove(void) {
     if (serviceIsActive(&g_ro_dmnt)) {
@@ -130,14 +131,18 @@ static bool sigpatch_apply(void) {
     };
     static const u8 k_nop[4] = { 0x1f, 0x20, 0x03, 0xd5 };
 
-    Service ro = {}, hen = {};
+    Service hen = {};
     Handle fs_proc = INVALID_HANDLE;
-    Result rc = kaihenGetRoSession(&ro);
-    if (R_SUCCEEDED(rc))
-        rc = kaihenOpenHomebrewSession(&ro, &hen);
-    if (R_SUCCEEDED(rc)) {
-        rc = henGetFilesystemProcess(&hen, &fs_proc);
-        serviceClose(&hen);
+    Result rc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    for (int attempt = 0; attempt < 6; attempt++) {
+        rc = open_hen_from_plugin(&hen);
+        if (R_SUCCEEDED(rc)) {
+            rc = henGetFilesystemProcess(&hen, &fs_proc);
+            serviceClose(&hen);
+        }
+        if (R_SUCCEEDED(rc) && fs_proc != INVALID_HANDLE)
+            break;
+        svcSleepThread(500000000ULL);
     }
     if (R_FAILED(rc) || fs_proc == INVALID_HANDLE) {
         nupLogf("[sigpatch] henGetFilesystemProcess failed: 0x%x\n", rc);
@@ -795,6 +800,8 @@ static Result serve_client_request(Handle session) {
     // 2. VFS commands (support HipcMapAlias A/B buffers)
     switch (cmd) {
     case NupVfsCmd_GetInfo: {
+        if (g_settings[6].value && !g_sigpatch_active)
+            sigpatch_apply();
         NupVfsInfo info = {
             .magic = NUPVFS_MAGIC,
             .version = NUPVFS_VERSION,
