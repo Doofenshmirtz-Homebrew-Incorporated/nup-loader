@@ -6,6 +6,7 @@
 #include "zbic.h"
 
 #include <malloc.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -492,6 +493,26 @@ static bool mod_dir_exists(FsFileSystem* sd, const char* path) {
            et == FsDirEntryType_Dir;
 }
 
+static bool mod_join_path(char* out, size_t out_sz, const char* fmt, ...) {
+    if (!out || !out_sz) return false;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(out, out_sz, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= out_sz) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+static const char* mod_dir_entry_name(const FsDirectoryEntry* e) {
+    const char* nm = e->name;
+    if (!memchr(nm, '\0', sizeof(e->name))) return NULL;
+    if (!nm[0] || nm[0] == '.' || nm[0] == '_' || strchr(nm, '/')) return NULL;
+    return nm;
+}
+
 static int cmp_pack_name(const void* a, const void* b) {
     return strcmp((const char*)a, (const char*)b);
 }
@@ -500,7 +521,8 @@ static u32 collect_enabled_pack_roots(FsFileSystem* sd, u64 tid,
                                       char out_roots[][0x200], u32 max_roots) {
     if (!sd || !tid || !max_roots) return 0;
     char packs_dir[0x100];
-    snprintf(packs_dir, sizeof(packs_dir), "/kaihen/mods/%016llx/packs", (unsigned long long)tid);
+    if (!mod_join_path(packs_dir, sizeof(packs_dir), "/kaihen/mods/%016llx/packs", (unsigned long long)tid))
+        return 0;
     FsDir dir = {};
     if (R_FAILED(nupRawFsOpenDir(sd, packs_dir, FsDirOpenMode_ReadDirs, &dir)))
         return 0;
@@ -509,15 +531,20 @@ static u32 collect_enabled_pack_roots(FsFileSystem* sd, u64 tid,
     FsDirectoryEntry ents[16];
     s64 got = 0;
     while (ncnt < 16 && R_SUCCEEDED(nupRawDirRead(&dir, &got, ents, 16)) && got > 0) {
+        if (got > 16) break;
         for (s64 i = 0; i < got && ncnt < 16; i++) {
-            const char* nm = ents[i].name;
-            if (!nm[0] || nm[0] == '.' || nm[0] == '_')
+            const char* nm = mod_dir_entry_name(&ents[i]);
+            if (!nm)
+                continue;
+            const size_t nlen = strlen(nm);
+            if (nlen >= sizeof(names[0]))
                 continue;
             char dis[0x240];
-            snprintf(dis, sizeof(dis), "%s/%s/.disabled", packs_dir, nm);
+            if (!mod_join_path(dis, sizeof(dis), "%s/%s/.disabled", packs_dir, nm))
+                continue;
             if (mod_file_exists(sd, dis))
                 continue;
-            snprintf(names[ncnt++], sizeof(names[0]), "%.63s", nm);
+            memcpy(names[ncnt++], nm, nlen + 1);
         }
     }
     serviceClose(&dir.s);
@@ -525,26 +552,29 @@ static u32 collect_enabled_pack_roots(FsFileSystem* sd, u64 tid,
         qsort(names, ncnt, sizeof(names[0]), cmp_pack_name);
     u32 out = 0;
     for (u32 i = 0; i < ncnt && out < max_roots; i++) {
-        snprintf(out_roots[out++], 0x200, "%s/%s", packs_dir, names[i]);
+        if (mod_join_path(out_roots[out], 0x200, "%s/%s", packs_dir, names[i]))
+            out++;
     }
     return out;
 }
 
 static bool find_exefs_override(const char* mod_name, char* out_path, size_t out_sz) {
-    if (!g_mod_enabled || !g_mod_sd || !g_mod_tid || !mod_name || !mod_name[0])
+    if (!g_mod_enabled || !g_mod_sd || !g_mod_tid || !mod_name || !mod_name[0] ||
+        mod_name[0] == '.' || strchr(mod_name, '/') || !out_path || !out_sz)
         return false;
     // Highest priority: flat /kaihen/mods/<tid>/exefs/<name>
-    snprintf(out_path, out_sz, "/kaihen/mods/%016llx/exefs/%s", (unsigned long long)g_mod_tid, mod_name);
-    if (mod_file_exists(g_mod_sd, out_path))
+    if (mod_join_path(out_path, out_sz, "/kaihen/mods/%016llx/exefs/%s", (unsigned long long)g_mod_tid, mod_name) &&
+        mod_file_exists(g_mod_sd, out_path))
         return true;
     // Named packs (last alphabetically wins)
     char packs[12][0x200];
     const u32 pcnt = collect_enabled_pack_roots(g_mod_sd, g_mod_tid, packs, 12);
     for (s32 i = (s32)pcnt - 1; i >= 0; i--) {
-        snprintf(out_path, out_sz, "%s/exefs/%s", packs[i], mod_name);
-        if (mod_file_exists(g_mod_sd, out_path))
+        if (mod_join_path(out_path, out_sz, "%s/exefs/%s", packs[i], mod_name) &&
+            mod_file_exists(g_mod_sd, out_path))
             return true;
     }
+    out_path[0] = '\0';
     return false;
 }
 
@@ -644,7 +674,8 @@ static void scan_ips_dir_for_build_id(FsFileSystem* sd, const char* dir_path,
     for (int i = 0; i < 4; i++) {
         if (!cands[i] || !cands[i][0]) continue;
         if (i > 0 && strcmp(cands[i], cands[i - 1]) == 0) continue;
-        snprintf(p, sizeof(p), "%s/%s.ips", dir_path, cands[i]);
+        if (!mod_join_path(p, sizeof(p), "%s/%s.ips", dir_path, cands[i]))
+            continue;
         if (mod_file_exists(sd, p)) {
             apply_ips_file(sd, p, nso_mem, nso_mem_sz, mod_name);
             return;
@@ -684,11 +715,12 @@ static void apply_ips_patches_for_nso(const u8 build_id[32], u8* nso_mem, u64 ns
         FsDirectoryEntry ents[16];
         s64 got = 0;
         while (R_SUCCEEDED(nupRawDirRead(&d, &got, ents, 16)) && got > 0) {
+            if (got > 16) break;
             for (s64 i = 0; i < got; i++) {
-                const char* nm = ents[i].name;
-                if (!nm[0] || nm[0] == '.' || nm[0] == '_') continue;
+                const char* nm = mod_dir_entry_name(&ents[i]);
+                if (!nm) continue;
                 char sub[0x240];
-                snprintf(sub, sizeof(sub), "%s/%s", global_roots[r], nm);
+                if (!mod_join_path(sub, sizeof(sub), "%s/%s", global_roots[r], nm)) continue;
                 scan_ips_dir_for_build_id(g_mod_sd, sub, trim_up, trim_lo, full_up, full_lo,
                                           nso_mem, nso_mem_sz, mod_name);
             }
@@ -701,14 +733,15 @@ static void apply_ips_patches_for_nso(const u8 build_id[32], u8* nso_mem, u64 ns
     const u32 pcnt = collect_enabled_pack_roots(g_mod_sd, g_mod_tid, packs, 12);
     for (u32 i = 0; i < pcnt; i++) {
         char sub[0x240];
-        snprintf(sub, sizeof(sub), "%s/exefs_patches", packs[i]);
+        if (!mod_join_path(sub, sizeof(sub), "%s/exefs_patches", packs[i])) continue;
         scan_ips_dir_for_build_id(g_mod_sd, sub, trim_up, trim_lo, full_up, full_lo,
                                   nso_mem, nso_mem_sz, mod_name);
     }
 
     // 3. Flat title patches: /kaihen/mods/<tid>/exefs_patches/
     char flat[0x180];
-    snprintf(flat, sizeof(flat), "/kaihen/mods/%016llx/exefs_patches", (unsigned long long)g_mod_tid);
+    if (!mod_join_path(flat, sizeof(flat), "/kaihen/mods/%016llx/exefs_patches", (unsigned long long)g_mod_tid))
+        return;
     scan_ips_dir_for_build_id(g_mod_sd, flat, trim_up, trim_lo, full_up, full_lo,
                               nso_mem, nso_mem_sz, mod_name);
 }
