@@ -143,14 +143,38 @@ static bool hook_MapAliasStack(const void* self, void** out_stack, const void* s
 static char g_safe_argv0[] = "";
 static char* g_safe_argv[] = { g_safe_argv0, NULL };
 
-static char** hook_GetHostArgv(void) {
-    char** argv = real_GetHostArgv ? real_GetHostArgv() : NULL;
-    if (argv) {
+static size_t host_argv_readable_span(u64 addr, size_t max) {
+    if (addr < 0x10000ull)
+        return 0;
+    size_t span = 0;
+    while (span < max) {
+        const u64 cur = addr + span;
+        if (cur < addr)
+            break;
         MemoryInfo mi = {};
         u32 pi = 0;
-        if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)argv)) && (mi.perm & Perm_R)) {
-            char* p0 = argv[0];
-            if (p0 && R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)p0)) && (mi.perm & Perm_R))
+        if (R_FAILED(svcQueryMemory(&mi, &pi, cur)) || !(mi.perm & Perm_R) || cur < mi.addr)
+            break;
+        const u64 off = cur - mi.addr;
+        if (off >= mi.size)
+            break;
+        const u64 rem = mi.size - off;
+        const size_t need = max - span;
+        span += rem < (u64)need ? (size_t)rem : need;
+    }
+    return span;
+}
+
+static char** hook_GetHostArgv(void) {
+    char** argv = real_GetHostArgv ? real_GetHostArgv() : NULL;
+    const u64 argv_addr = (u64)(uintptr_t)argv;
+    if (argv && (argv_addr & (_Alignof(char*) - 1u)) == 0 &&
+        host_argv_readable_span(argv_addr, sizeof(char*)) == sizeof(char*)) {
+        char* p0 = NULL;
+        memcpy(&p0, argv, sizeof(p0));
+        if (p0) {
+            const size_t p0_span = host_argv_readable_span((u64)(uintptr_t)p0, 4096);
+            if (p0_span > 0 && memchr(p0, '\0', p0_span) != NULL)
                 return argv;
         }
     }
