@@ -188,7 +188,9 @@ static bool hooks_is_readable(u64 addr, u64 sz) {
     MemoryInfo mi = {};
     u32 pi = 0;
     if (R_FAILED(svcQueryMemory(&mi, &pi, addr))) return false;
-    return (mi.perm & Perm_R) && (addr + sz <= mi.addr + mi.size);
+    if (!(mi.perm & Perm_R) || addr < mi.addr) return false;
+    const u64 off = addr - mi.addr;
+    return off < mi.size && sz <= mi.size - off;
 }
 
 static void check_compat2_shader_version(int count, const void* stageData) {
