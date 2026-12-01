@@ -2280,6 +2280,20 @@ void nupSvcHipcSetInStartup(bool in_startup) {
     }
 }
 
+static Result ipc_user_buffer_check(u64 addr, u64 size) {
+    if (!addr || (addr & 0xFFFull))
+        return MAKERESULT(Module_Kernel, KernelError_InvalidAddress);
+    if (!size || (size & 0xFFFull))
+        return MAKERESULT(Module_Kernel, KernelError_InvalidSize);
+    MemoryInfo mi = {};
+    u32 pi = 0;
+    if (size > UINT64_MAX - addr || R_FAILED(svcQueryMemory(&mi, &pi, addr)) ||
+        (mi.perm & (Perm_R | Perm_W)) != (Perm_R | Perm_W) ||
+        addr < mi.addr || addr - mi.addr > mi.size || mi.size - (addr - mi.addr) < 0x100ull)
+        return MAKERESULT(Module_Kernel, KernelError_InvalidMemoryState);
+    return 0;
+}
+
 // --- Central SVC Dispatcher (called from svc_entry.s on private 64 KiB stack) ---
 
 int nupSvcDispatch(u64* regs, u32 svc_num) {
@@ -2367,6 +2381,13 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         const Handle h = with_ubuf ? (Handle)regs[2] : (Handle)regs[0];
         u8* m = with_ubuf ? (u8*)(uintptr_t)regs[0] : (u8*)armGetTls();
         const u64 ubuf_sz = with_ubuf ? regs[1] : 0x100ull;
+        if (with_ubuf) {
+            const Result brc = ipc_user_buffer_check((u64)(uintptr_t)m, ubuf_sz);
+            if (R_FAILED(brc)) {
+                regs[0] = brc;
+                return 1;
+            }
+        }
 
         // Snapshot incoming IPC buffer onto private 64 KiB stack so logging / SD IPC
         // (which use armGetTls()) can never clobber the parsed request.
