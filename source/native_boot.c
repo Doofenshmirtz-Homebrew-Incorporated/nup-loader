@@ -252,17 +252,35 @@ typedef struct {
 } PfsEntry;
 
 static Result write_pfs0(FsFileSystem* sd, const char* out_path, PfsEntry* items, u32 count) {
+    if (!sd || !out_path || (count > 0 && !items))
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
     u32 str_sz = 0;
     for (u32 i = 0; i < count; i++) {
+        const char* nul = (const char*)memchr(items[i].name, '\0', sizeof(items[i].name));
+        if (!nul)
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        const u64 nbytes = (u64)(nul - items[i].name) + 1ull;
+        if (nbytes > (u64)0xFFFFFFE0u - str_sz)
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
         items[i].name_off = str_sz;
-        str_sz += (u32)strlen(items[i].name) + 1u;
+        str_sz += (u32)nbytes;
     }
     const u32 str_aligned = (str_sz + 0x1Fu) & ~0x1Fu;
-    const u64 hdr_sz = 16ull + (u64)count * 24ull + str_aligned;
+    const u64 entries_sz = (u64)count * 24ull;
+    const u64 hdr_sz = 16ull + entries_sz + (u64)str_aligned;
+    if (hdr_sz > (u64)INT64_MAX)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
     u64 data_pos = 0;
     for (u32 i = 0; i < count; i++) {
+        if (items[i].size > (u64)INT64_MAX - 0x1Full)
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        const u64 aligned_sz = (items[i].size + 0x1Full) & ~0x1Full;
+        if (aligned_sz > (u64)INT64_MAX - hdr_sz - data_pos)
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
         items[i].data_off = data_pos;
-        data_pos += (items[i].size + 0x1Fu) & ~0x1Full;
+        data_pos += aligned_sz;
     }
     const u64 total_sz = hdr_sz + data_pos;
 
@@ -273,11 +291,11 @@ static Result write_pfs0(FsFileSystem* sd, const char* out_path, PfsEntry* items
     memcpy(hdr + 4, &count, 4);
     memcpy(hdr + 8, &str_aligned, 4);
     for (u32 i = 0; i < count; i++) {
-        u8* e = hdr + 16 + i * 24;
+        u8* e = hdr + 16ull + (u64)i * 24ull;
         memcpy(e + 0,  &items[i].data_off, 8);
         memcpy(e + 8,  &items[i].size, 8);
         memcpy(e + 16, &items[i].name_off, 4);
-        memcpy(hdr + 16 + count * 24 + items[i].name_off, items[i].name, strlen(items[i].name) + 1);
+        memcpy(hdr + 16ull + entries_sz + items[i].name_off, items[i].name, strlen(items[i].name) + 1);
     }
 
     nupRawFsDeleteFile(sd, out_path);
