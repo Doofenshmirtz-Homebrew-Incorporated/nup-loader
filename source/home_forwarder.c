@@ -710,6 +710,18 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         goto cleanup;
     }
 
+    // Ensure hosversion is populated so libounce's [2.0.0+] NCM wrappers don't return 0x4b59
+    if (hosversionGet() == 0) {
+        if (R_SUCCEEDED(setsysInitialize())) {
+            SetSysFirmwareVersion fw = {};
+            if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw)))
+                hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+            setsysExit();
+        }
+        if (hosversionGet() == 0)
+            hosversionSet(MAKEHOSVERSION(23, 0, 1));
+    }
+
     // Install into NCM (SdCard) + NS ApplicationRecord
     rc = ncmInitialize();
     if (R_FAILED(rc)) { set_msg(out_msg, out_msg_sz, "HOME install: ncmInit failed 0x%x", rc); goto cleanup; }
@@ -717,24 +729,32 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     NcmContentMetaDatabase db = {};
     rc = ncmOpenContentStorage(&cs, NcmStorageId_SdCard);
     if (R_FAILED(rc)) {
-        (void)ncmActivateContentStorage(NcmStorageId_SdCard);
+        Result arc = ncmActivateContentStorage(NcmStorageId_SdCard);
+        if (R_FAILED(arc)) {
+            (void)ncmCreateContentStorage(NcmStorageId_SdCard);
+            arc = ncmActivateContentStorage(NcmStorageId_SdCard);
+        }
         rc = ncmOpenContentStorage(&cs, NcmStorageId_SdCard);
-    }
-    if (R_FAILED(rc)) {
-        ncmExit();
-        set_msg(out_msg, out_msg_sz, "HOME install: open SD ContentStorage failed 0x%x", rc);
-        goto cleanup;
+        if (R_FAILED(rc)) {
+            ncmExit();
+            set_msg(out_msg, out_msg_sz, "HOME install: open SD ContentStorage 0x%x (act=0x%x)", rc, arc);
+            goto cleanup;
+        }
     }
     rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_SdCard);
     if (R_FAILED(rc)) {
-        (void)ncmActivateContentMetaDatabase(NcmStorageId_SdCard);
+        Result arc = ncmActivateContentMetaDatabase(NcmStorageId_SdCard);
+        if (R_FAILED(arc)) {
+            (void)ncmCreateContentMetaDatabase(NcmStorageId_SdCard);
+            arc = ncmActivateContentMetaDatabase(NcmStorageId_SdCard);
+        }
         rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_SdCard);
-    }
-    if (R_FAILED(rc)) {
-        ncmContentStorageClose(&cs);
-        ncmExit();
-        set_msg(out_msg, out_msg_sz, "HOME install: open SD MetaDB failed 0x%x", rc);
-        goto cleanup;
+        if (R_FAILED(rc)) {
+            ncmContentStorageClose(&cs);
+            ncmExit();
+            set_msg(out_msg, out_msg_sz, "HOME install: open SD MetaDB 0x%x (act=0x%x)", rc, arc);
+            goto cleanup;
+        }
     }
 
     rc = ncm_install_nca(&cs, prog_sha, prog_nca, prog_nca_sz);
