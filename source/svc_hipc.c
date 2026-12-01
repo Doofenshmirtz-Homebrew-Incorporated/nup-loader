@@ -1488,8 +1488,25 @@ static void log_preserving(u8* m, const char* fmt, ...) {
 // otherwise those requests bypass the VFS and go straight to the donor's real FS.
 static bool forward_control_track(u64* regs, Handle h, u8* m, const ParsedIpc* req,
                                   bool with_user_buf, u64 ubuf_sz) {
+    if (req->cmd == 1u) {
+        // CopyFromCurrentDomain would hand out an untracked session to a domain
+        // object, bypassing the VFS and the NAND guards. Only the services routed
+        // through this helper are covered (fsp-srv, aoc, bcat); a session that is
+        // not tracked keeps the native pass-through.
+        nupSpinLock(&g_svc_lock);
+        TrackedSession* cs = session_find_locked(h);
+        const TrackedSessionKind ckind = cs ? cs->kind : SESS_NONE;
+        nupSpinUnlock(&g_svc_lock);
+        if (ckind == SESS_NONE)
+            return false;
+        write_cmif_reply(m, false, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+        regs[0] = 0;
+        log_preserving(m, "[svc-ipc] %s h=0x%x CopyFromCurrentDomain refused (tracked)\n",
+                       session_kind_name(ckind), h);
+        return true;
+    }
     if (req->cmd != 0u && req->cmd != 2u && req->cmd != 4u)
-        return false; // CopyFromCurrentDomain / QueryPointerBufferSize: pass through
+        return false; // QueryPointerBufferSize: pass through
     nupSpinLock(&g_svc_lock);
     TrackedSession* ps = session_find_locked(h);
     const TrackedSessionKind kind = ps ? ps->kind : SESS_NONE;
