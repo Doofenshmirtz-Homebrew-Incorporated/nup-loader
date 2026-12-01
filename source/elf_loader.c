@@ -209,7 +209,7 @@ static bool mod_range_ok(const LoadedModule* mod, u64 off, u64 size) {
 
 // off is a 4-byte aligned instruction offset inside .text, which ends at rodata_off.
 static bool mod_text_off_ok(const LoadedModule* mod, u64 off) {
-    return (off & 3u) == 0 && off < mod->rodata_off && off < mod->total_size;
+    return off != 0 && (off & 3u) == 0 && off < mod->rodata_off && off < mod->total_size;
 }
 
 static bool parse_mod0(LoadedModule* mod) {
