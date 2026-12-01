@@ -805,14 +805,22 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         goto cleanup;
     }
 
+    Result ctl_rc = 0;
     rc = nsInitialize();
     if (R_SUCCEEDED(rc)) {
         Service am = {};
         rc = nsGetApplicationManagerInterface(&am);
         if (R_SUCCEEDED(rc)) {
             rc = ns_push_record(&am, entry->title_id, &mkey, (u8)target_storage);
-            if (R_SUCCEEDED(rc))
+            if (R_SUCCEEDED(rc)) {
                 ns_invalidate_control(&am, entry->title_id);
+                NsApplicationControlData* cd = (NsApplicationControlData*)malloc(sizeof(NsApplicationControlData));
+                if (cd) {
+                    u64 csz = 0;
+                    ctl_rc = nsGetApplicationControlData(NsApplicationControlSource_Storage, entry->title_id, cd, sizeof(*cd), &csz);
+                    free(cd);
+                }
+            }
             serviceClose(&am);
         }
         nsExit();
@@ -837,9 +845,9 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     sd_write_file(sd, tpath, entry->path, strlen(entry->path));
     sd_write_file(sd, ipath, &ids, sizeof(ids));
 
-    set_msg(out_msg, out_msg_sz, "Added to HOME (%s): %s (%016llx)",
+    set_msg(out_msg, out_msg_sz, "Added to HOME (%s, ctl=0x%x): %s",
             target_storage == NcmStorageId_SdCard ? "SD" : "Internal",
-            entry->label, (unsigned long long)entry->title_id);
+            ctl_rc, entry->label);
     rc = 0;
 
 cleanup:
