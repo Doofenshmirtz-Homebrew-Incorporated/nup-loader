@@ -287,11 +287,16 @@ u64 nupTraceRecord(u32 slot_idx, u64 lr, u64 x0, u64 x1, u64 x2, u64 x3) {
 }
 
 static void fmt_trace_addr(u64 addr, char* out, size_t out_sz) {
+    if (!out || out_sz == 0)
+        return;
     if (g_trace_mods) {
-        for (u32 m = 0; m < g_trace_mods->count; m++) {
+        u32 mod_count = g_trace_mods->count;
+        if (mod_count > MAX_LOADED_MODULES)
+            mod_count = MAX_LOADED_MODULES;
+        for (u32 m = 0; m < mod_count; m++) {
             const LoadedModule* mod = &g_trace_mods->mods[m];
-            if (addr >= mod->nso_base && addr < mod->nso_base + mod->total_size) {
-                snprintf(out, out_sz, "%s+0x%llx", mod->name,
+            if (addr >= mod->nso_base && (addr - mod->nso_base) < mod->total_size) {
+                snprintf(out, out_sz, "%.31s+0x%llx", mod->name,
                          (unsigned long long)(addr - mod->nso_base));
                 return;
             }
@@ -308,23 +313,31 @@ void nupTraceDumpRecent(const char* reason, u32 max_entries) {
         max_entries = NUP_TRACE_RING_SIZE;
     const u64 count = cur_seq < max_entries ? cur_seq : (u64)max_entries;
     const u64 start_seq = cur_seq - count + 1ULL;
+    u32 slot_count = __atomic_load_n(&g_slot_count, __ATOMIC_ACQUIRE);
+    if (slot_count > NUP_TRACE_MAX_SLOTS)
+        slot_count = NUP_TRACE_MAX_SLOTS;
 
     nupLogf("=== [TRACE FLIGHT RECORDER: %s] total_calls=%llu dropped=%llu showing_last=%llu (slots=%u/%u ovf=%u) ===\n",
             reason ? reason : "dump",
             (unsigned long long)cur_seq, (unsigned long long)g_dropped_total,
-            (unsigned long long)count, g_slot_count, NUP_TRACE_MAX_SLOTS, g_overflow_count);
-    for (u64 s = start_seq; s <= cur_seq; s++) {
+            (unsigned long long)count, slot_count, NUP_TRACE_MAX_SLOTS, g_overflow_count);
+    for (u64 n = 0; n < count; n++) {
+        const u64 s = start_seq + n;
         const TraceRingEntry* e = &g_ring[s & (NUP_TRACE_RING_SIZE - 1u)];
         const u64 eseq = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
         if (eseq != s)
             continue;
         const u32 idx = e->slot_idx;
-        if (idx >= g_slot_count)
+        if (idx >= slot_count)
+            continue;
+        const char* mod_name = g_slots[idx].mod_name;
+        const char* sym_name = g_slots[idx].name;
+        if (!mod_name || !sym_name)
             continue;
         char lr_s[64];
         fmt_trace_addr(e->caller_lr, lr_s, sizeof(lr_s));
         nupLogf("  #%llu [%s] %s (x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx) <- %s\n",
-                (unsigned long long)s, g_slots[idx].mod_name, g_slots[idx].name,
+                (unsigned long long)s, mod_name, sym_name,
                 (unsigned long long)e->x0, (unsigned long long)e->x1,
                 (unsigned long long)e->x2, (unsigned long long)e->x3, lr_s);
     }
@@ -347,43 +360,55 @@ void nupTracePollHeartbeat(u32 elapsed_ms, bool boot_phase) {
 
     // 2. First-seen API discovery (steady-state summary without flooding)
     u32 logged_now = 0;
-    for (u32 i = 0; i < g_slot_count && logged_now < 48; i++) {
+    u32 slot_count = __atomic_load_n(&g_slot_count, __ATOMIC_ACQUIRE);
+    if (slot_count > NUP_TRACE_MAX_SLOTS)
+        slot_count = NUP_TRACE_MAX_SLOTS;
+    for (u32 i = 0; i < slot_count && logged_now < 48; i++) {
         const u32 h = __atomic_load_n(&g_slots[i].hits, __ATOMIC_ACQUIRE);
         if (h > 0 && g_slots[i].logged == 0) {
+            const char* mod_name = g_slots[i].mod_name;
+            const char* sym_name = g_slots[i].name;
+            if (!mod_name || !sym_name)
+                continue;
             g_slots[i].logged = h;
             char lr_s[64];
             fmt_trace_addr(g_slots[i].first_lr, lr_s, sizeof(lr_s));
             // Best-effort thread-name decode: runs on loader thread, never on hot path.
             char tname[32] = {};
-            if (strstr(g_slots[i].name, "SetThreadName") != NULL && g_slots[i].first_x1) {
+            if (strstr(sym_name, "SetThreadName") != NULL && g_slots[i].first_x1) {
                 MemoryInfo mi = {};
                 u32 pi = 0;
                 u64 a = g_slots[i].first_x1;
                 if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, a)) && (mi.perm & Perm_R) && a >= mi.addr) {
-                    char tmp[32];
-                    u64 avail = (mi.addr + mi.size) - a;
-                    u64 n = avail < sizeof(tmp) ? avail : sizeof(tmp);
-                    if (n > 0) {
-                        memcpy(tmp, (const void*)(uintptr_t)a, (size_t)n);
-                        if (n < sizeof(tmp)) tmp[n] = '\0';
-                        else tmp[sizeof(tmp) - 1] = '\0';
-                        size_t k = 0;
-                        while (k < sizeof(tmp) && tmp[k] >= 0x20 && tmp[k] < 0x7f) k++;
-                        if (k > 0 && (k >= sizeof(tmp) || tmp[k] == '\0')) {
-                            memcpy(tname, tmp, k);
-                            tname[k] = '\0';
+                    const u64 off = a - mi.addr;
+                    if (off < mi.size) {
+                        char tmp[sizeof(tname)];
+                        const u64 avail = mi.size - off;
+                        const u64 max_copy = sizeof(tmp) - 1u;
+                        u64 n = avail < max_copy ? avail : max_copy;
+                        if (n > UINT64_MAX - a)
+                            n = UINT64_MAX - a;
+                        if (n > 0) {
+                            memcpy(tmp, (const void*)(uintptr_t)a, (size_t)n);
+                            tmp[n] = '\0';
+                            size_t k = 0;
+                            while (k < n && tmp[k] >= 0x20 && tmp[k] < 0x7f) k++;
+                            if (k > 0 && (k == n || tmp[k] == '\0')) {
+                                memcpy(tname, tmp, k);
+                                tname[k] = '\0';
+                            }
                         }
                     }
                 }
             }
             if (tname[0])
                 nupLogBufferedf("[trace-api %ums] [%s] %s (hits=%u x0=0x%llx x1=0x%llx '%s' <- %s)\n",
-                                elapsed_ms, g_slots[i].mod_name, g_slots[i].name, h,
+                                elapsed_ms, mod_name, sym_name, h,
                                 (unsigned long long)g_slots[i].first_x0,
                                 (unsigned long long)g_slots[i].first_x1, tname, lr_s);
             else
                 nupLogBufferedf("[trace-api %ums] [%s] %s (hits=%u x0=0x%llx x1=0x%llx <- %s)\n",
-                                elapsed_ms, g_slots[i].mod_name, g_slots[i].name, h,
+                                elapsed_ms, mod_name, sym_name, h,
                                 (unsigned long long)g_slots[i].first_x0,
                                 (unsigned long long)g_slots[i].first_x1, lr_s);
             logged_now++;
