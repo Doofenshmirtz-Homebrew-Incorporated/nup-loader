@@ -458,14 +458,14 @@ static Result ncm_install_nca(NcmContentStorage* cs, const u8 id[16], const u8* 
     return rc;
 }
 
-static Result ns_push_record(Service* am, u64 app_id, const NcmContentMetaKey* key) {
+static Result ns_push_record(Service* am, u64 app_id, const NcmContentMetaKey* key, u8 storage_id) {
     struct {
         NcmContentMetaKey key;
         u8 storage;
         u8 pad[7];
     } rec = {};
     rec.key = *key;
-    rec.storage = NcmStorageId_SdCard;
+    rec.storage = storage_id;
     const struct { u8 event; u8 pad[7]; u64 app; } in = { 3, {0}, app_id };
     return serviceDispatchIn(am, 16, in,
         .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In},
@@ -608,6 +608,8 @@ typedef struct {
     u8 prog_id[16];
     u8 ctrl_id[16];
     u8 meta_id[16];
+    u8 storage_id;
+    u8 pad[7];
 } HomeIdsRecord;
 
 Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
@@ -722,39 +724,43 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
             hosversionSet(MAKEHOSVERSION(23, 0, 1));
     }
 
-    // Install into NCM (SdCard) + NS ApplicationRecord
+    // Install into NCM (try SdCard first; fall back to BuiltInUser on non-Express SD cards)
     rc = ncmInitialize();
     if (R_FAILED(rc)) { set_msg(out_msg, out_msg_sz, "HOME install: ncmInit failed 0x%x", rc); goto cleanup; }
     NcmContentStorage cs = {};
     NcmContentMetaDatabase db = {};
-    rc = ncmOpenContentStorage(&cs, NcmStorageId_SdCard);
-    if (R_FAILED(rc)) {
-        Result arc = ncmActivateContentStorage(NcmStorageId_SdCard);
-        if (R_FAILED(arc)) {
-            (void)ncmCreateContentStorage(NcmStorageId_SdCard);
-            arc = ncmActivateContentStorage(NcmStorageId_SdCard);
+    NcmStorageId target_storage = NcmStorageId_SdCard;
+    bool ncm_opened = false;
+    static const NcmStorageId k_storages[2] = { NcmStorageId_SdCard, NcmStorageId_BuiltInUser };
+    for (int si = 0; si < 2; si++) {
+        NcmStorageId st = k_storages[si];
+        Result rc_cs = ncmOpenContentStorage(&cs, st);
+        if (R_FAILED(rc_cs)) {
+            (void)ncmActivateContentStorage(st);
+            rc_cs = ncmOpenContentStorage(&cs, st);
         }
-        rc = ncmOpenContentStorage(&cs, NcmStorageId_SdCard);
-        if (R_FAILED(rc)) {
-            ncmExit();
-            set_msg(out_msg, out_msg_sz, "HOME install: open SD ContentStorage 0x%x (act=0x%x)", rc, arc);
-            goto cleanup;
+        if (R_FAILED(rc_cs)) {
+            rc = rc_cs;
+            continue;
         }
+        Result rc_db = ncmOpenContentMetaDatabase(&db, st);
+        if (R_FAILED(rc_db)) {
+            (void)ncmActivateContentMetaDatabase(st);
+            rc_db = ncmOpenContentMetaDatabase(&db, st);
+        }
+        if (R_SUCCEEDED(rc_db)) {
+            target_storage = st;
+            ncm_opened = true;
+            rc = 0;
+            break;
+        }
+        ncmContentStorageClose(&cs);
+        rc = rc_db;
     }
-    rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_SdCard);
-    if (R_FAILED(rc)) {
-        Result arc = ncmActivateContentMetaDatabase(NcmStorageId_SdCard);
-        if (R_FAILED(arc)) {
-            (void)ncmCreateContentMetaDatabase(NcmStorageId_SdCard);
-            arc = ncmActivateContentMetaDatabase(NcmStorageId_SdCard);
-        }
-        rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_SdCard);
-        if (R_FAILED(rc)) {
-            ncmContentStorageClose(&cs);
-            ncmExit();
-            set_msg(out_msg, out_msg_sz, "HOME install: open SD MetaDB 0x%x (act=0x%x)", rc, arc);
-            goto cleanup;
-        }
+    if (!ncm_opened) {
+        ncmExit();
+        set_msg(out_msg, out_msg_sz, "HOME install: open NCM (SD+User) failed 0x%x", rc);
+        goto cleanup;
     }
 
     rc = ncm_install_nca(&cs, prog_sha, prog_nca, prog_nca_sz);
@@ -804,7 +810,7 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         Service am = {};
         rc = nsGetApplicationManagerInterface(&am);
         if (R_SUCCEEDED(rc)) {
-            rc = ns_push_record(&am, entry->title_id, &mkey);
+            rc = ns_push_record(&am, entry->title_id, &mkey, (u8)target_storage);
             if (R_SUCCEEDED(rc))
                 ns_invalidate_control(&am, entry->title_id);
             serviceClose(&am);
@@ -827,10 +833,13 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     memcpy(ids.prog_id, prog_sha, 16);
     memcpy(ids.ctrl_id, ctrl_sha, 16);
     memcpy(ids.meta_id, meta_sha, 16);
+    ids.storage_id = (u8)target_storage;
     sd_write_file(sd, tpath, entry->path, strlen(entry->path));
     sd_write_file(sd, ipath, &ids, sizeof(ids));
 
-    set_msg(out_msg, out_msg_sz, "Added to HOME: %s (%016llx)", entry->label, (unsigned long long)entry->title_id);
+    set_msg(out_msg, out_msg_sz, "Added to HOME (%s): %s (%016llx)",
+            target_storage == NcmStorageId_SdCard ? "SD" : "Internal",
+            entry->label, (unsigned long long)entry->title_id);
     rc = 0;
 
 cleanup:
@@ -877,9 +886,10 @@ Result homeForwarderRemove(FsFileSystem* sd, u64 title_id,
 
     if (have_ids && R_SUCCEEDED(ncmInitialize())) {
         const HomeIdsRecord* ids = (const HomeIdsRecord*)idbuf;
+        const NcmStorageId st = ids->storage_id ? (NcmStorageId)ids->storage_id : NcmStorageId_SdCard;
         NcmContentStorage cs = {};
         NcmContentMetaDatabase db = {};
-        if (R_SUCCEEDED(ncmOpenContentMetaDatabase(&db, NcmStorageId_SdCard))) {
+        if (R_SUCCEEDED(ncmOpenContentMetaDatabase(&db, st))) {
             bool has = false;
             if (R_SUCCEEDED(ncmContentMetaDatabaseHas(&db, &has, &ids->meta_key)) && has) {
                 ncmContentMetaDatabaseRemove(&db, &ids->meta_key);
@@ -887,7 +897,7 @@ Result homeForwarderRemove(FsFileSystem* sd, u64 title_id,
             }
             ncmContentMetaDatabaseClose(&db);
         }
-        if (R_SUCCEEDED(ncmOpenContentStorage(&cs, NcmStorageId_SdCard))) {
+        if (R_SUCCEEDED(ncmOpenContentStorage(&cs, st))) {
             const u8* cids[3] = { ids->prog_id, ids->ctrl_id, ids->meta_id };
             for (int i = 0; i < 3; i++) {
                 NcmContentId cid = {};
