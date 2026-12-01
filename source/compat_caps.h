@@ -11,6 +11,8 @@ typedef enum {
     NUP_STACK_SWITCH2,
 } NupTargetStack;
 
+#define NUP_MAX_SAC_SERVICES 128
+
 typedef struct {
     // Measured donor host process capabilities (from current host SVCs)
     u64 donor_pid;
@@ -37,6 +39,8 @@ typedef struct {
     bool target_declares_sw2_stack;
     char target_proc_name[17];
     char target_stack_services[96];
+    char target_sac_services[NUP_MAX_SAC_SERVICES][9];
+    u32  target_sac_stored;
 
     // Derived ABI / capability negotiation flags (strictly capability- and ABI-driven)
     bool target_is_switch1;     // Switch 1 / legacy stack ABI class

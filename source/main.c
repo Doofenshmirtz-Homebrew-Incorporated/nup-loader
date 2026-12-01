@@ -473,11 +473,15 @@ static void log_policy_diag(FsFileSystem* sd, const char* fmt, ...) {
     }
 }
 
-static bool ensure_donor_policy_cached(FsFileSystem* sd, u64 donor, bool want_sw1) {
+static bool ensure_donor_policy_cached(FsFileSystem* sd, u64 donor, bool want_sw1, u32 required_sysres) {
     if (!sd || !donor) return false;
     char pol_path[0x80];
     snprintf(pol_path, sizeof(pol_path), "/kaihen/bin/policy/%016llx.nsp", (unsigned long long)donor);
-    const u32 min_sysres = want_sw1 ? 0x4000000u : 0x6000000u;
+    u32 min_sysres = want_sw1 ? 0x4000000u : 0x6000000u;
+    if (required_sysres > min_sysres) {
+        const u64 aligned = ((u64)required_sysres + 0x1FFFFFull) & ~0x1FFFFFull;
+        min_sysres = (aligned > 0x1FE00000ull) ? 0x1FE00000u : (u32)aligned;
+    }
     const u32 existing = read_pfs0_npdm_sysres(sd, pol_path);
     if (existing >= min_sysres)
         return true;
@@ -631,8 +635,8 @@ static Result try_auto_donor_pivot(FsFileSystem* sd, Handle hen_sm,
     }
 
     // Ensure donor's boosted Mount #1 policy PFS0 exists on SD BEFORE launching donor,
-    // so the very first launch already gets 64 MiB (Sw1) / 96 MiB (Sw2) sysres + VAM.
-    ensure_donor_policy_cached(sd, donor, want_sw1);
+    // raising sysres to max(64/96 MiB, target_sysres) so the very first launch covers it.
+    ensure_donor_policy_cached(sd, donor, want_sw1, target_sysres);
 
     if (!native_boot) {
         Result wrc = nupUiWriteAutolaunchOnce(sd, entry->path, trace_mode);
@@ -1246,7 +1250,7 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
             svcGetInfo(&host_sysres, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
             const u32 target_sysres = read_target_sysres(&g_sd, entry);
             if (target_sysres > 0 && host_sysres < target_sysres) {
-                ensure_donor_policy_cached(&g_sd, host_tid, target_is_sw1);
+                ensure_donor_policy_cached(&g_sd, host_tid, target_is_sw1, target_sysres);
                 char pol[0x80];
                 snprintf(pol, sizeof(pol), "/kaihen/bin/policy/%016llx.nsp", (unsigned long long)host_tid);
                 const u32 host_cached_sr = read_pfs0_npdm_sysres(&g_sd, pol);

@@ -37,11 +37,13 @@ static const char* const k_sw2_svcs[] = {
 };
 
 static bool scan_npdm_sac(const u8* npdm, size_t len, bool* out_legacy, bool* out_sw2,
-                          u32* out_count, char* out_services, size_t out_services_sz) {
+                          u32* out_count, char* out_services, size_t out_services_sz,
+                          char (*out_all_svcs)[9], u32* out_all_stored) {
     if (out_legacy) *out_legacy = false;
     if (out_sw2) *out_sw2 = false;
     if (out_count) *out_count = 0;
     if (out_services && out_services_sz) out_services[0] = '\0';
+    if (out_all_stored) *out_all_stored = 0;
     if (!npdm || len < 0x78)
         return false;
 
@@ -71,6 +73,10 @@ static bool scan_npdm_sac(const u8* npdm, size_t len, bool* out_legacy, bool* ou
             char svc[9] = {};
             memcpy(svc, npdm + pos, nlen);
             if (out_count) (*out_count)++;
+            if (out_all_svcs && out_all_stored && *out_all_stored < NUP_MAX_SAC_SERVICES) {
+                memcpy(out_all_svcs[*out_all_stored], svc, sizeof(svc));
+                (*out_all_stored)++;
+            }
             const bool legacy = str_in_list(svc, k_legacy_svcs,
                 sizeof(k_legacy_svcs) / sizeof(k_legacy_svcs[0]));
             const bool sw2 = str_in_list(svc, k_sw2_svcs,
@@ -90,7 +96,7 @@ static bool scan_npdm_sac(const u8* npdm, size_t len, bool* out_legacy, bool* ou
 
 NupTargetStack nupNpdmDetectStack(const u8* npdm, size_t len) {
     bool legacy = false, sw2 = false;
-    scan_npdm_sac(npdm, len, &legacy, &sw2, NULL, NULL, 0);
+    scan_npdm_sac(npdm, len, &legacy, &sw2, NULL, NULL, 0, NULL, NULL);
     if (legacy != sw2)
         return legacy ? NUP_STACK_SWITCH1 : NUP_STACK_SWITCH2;
     return NUP_STACK_UNKNOWN;
@@ -161,7 +167,9 @@ void nupCollectRuntimeCaps(NupRuntimeCapabilities* caps, NupArchive* nup,
                     &caps->target_declares_sw2_stack,
                     &caps->target_sac_count,
                     caps->target_stack_services,
-                    sizeof(caps->target_stack_services));
+                    sizeof(caps->target_stack_services),
+                    caps->target_sac_services,
+                    &caps->target_sac_stored);
                 if (caps->target_sac_valid &&
                     nupTargetStackFromTitleId(target_tid) == NUP_STACK_UNKNOWN &&
                     caps->target_declares_legacy_stack != caps->target_declares_sw2_stack) {

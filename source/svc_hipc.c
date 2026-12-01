@@ -1480,6 +1480,13 @@ static bool is_core_service(const char* name) {
 // The proxy looks services up with FS's registration, so anything not listed
 // here stays denied (or gets a stand-in) instead of escaping the donor's ACL.
 // Exact names only; core services are never proxied.
+static bool sac_pattern_matches(const char* pattern, const char* name) {
+    const size_t plen = strlen(pattern);
+    if (plen > 0 && pattern[plen - 1] == '*')
+        return strncmp(pattern, name, plen - 1) == 0;
+    return strcmp(pattern, name) == 0;
+}
+
 static bool is_hen_proxy_allowed(const char* name) {
     static const char* const allowed[] = {
         "ectx:aw", "pctl:a", "pctl:r", "pctl:s", "ssl:s"
@@ -1488,6 +1495,12 @@ static bool is_hen_proxy_allowed(const char* name) {
         return false;
     for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
         if (strcmp(name, allowed[i]) == 0)
+            return true;
+    }
+    const u32 n = g_caps.target_sac_stored <= NUP_MAX_SAC_SERVICES
+        ? g_caps.target_sac_stored : NUP_MAX_SAC_SERVICES;
+    for (u32 i = 0; i < n; i++) {
+        if (sac_pattern_matches(g_caps.target_sac_services[i], name))
             return true;
     }
     return false;
@@ -1654,6 +1667,7 @@ static bool handle_sm_ipc(u64* regs, Handle h, u8* m, const u8* req_buf, bool wi
         }
         if (R_SUCCEEDED(prc) && ph != INVALID_HANDLE) {
             nupLogf("[svc-sm] GetService('%s') -> HEN proxy OK (h=0x%x, bypassed 0x1015)\n", svc_name, ph);
+            nupLogFlush();
             if (req.is_tipc) write_tipc_reply(m, 0, ph);
             else write_cmif_reply(m, false, 0, NULL, 0, 0, ph, INVALID_HANDLE);
             out_h = ph;
@@ -1668,6 +1682,7 @@ static bool handle_sm_ipc(u64* regs, Handle h, u8* m, const u8* req_buf, bool wi
                 if (sh != INVALID_HANDLE) {
                     nupLogf("[svc-sm] GetService('%s') -> virtual stand-in h=0x%x (both SM & HEN denied)\n",
                             svc_name, sh);
+                    nupLogFlush();
                     if (req.is_tipc) write_tipc_reply(m, 0, sh);
                     else write_cmif_reply(m, false, 0, NULL, 0, 0, sh, INVALID_HANDLE);
                     regs[0] = 0;
@@ -1675,6 +1690,7 @@ static bool handle_sm_ipc(u64* regs, Handle h, u8* m, const u8* req_buf, bool wi
                 }
             }
             nupLogf("[svc-sm] GetService('%s') -> ACL_DENIED 0x1015 (HEN proxy rc=0x%x)\n", svc_name, prc);
+            nupLogFlush();
             memcpy(m, fail_reply, sizeof(fail_reply));
         }
     }
