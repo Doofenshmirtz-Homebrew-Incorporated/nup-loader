@@ -87,7 +87,8 @@ void nupCollectRuntimeCaps(NupRuntimeCapabilities* caps, NupArchive* nup,
                     memcpy(&sac_sz, npdm + aci0_off + 0x2c, 4);
                     const u64 sac_start = (u64)aci0_off + sac_off;
                     const u64 sac_end = sac_start + sac_sz;
-                    if (sac_sz > 0 && sac_end <= rlen) {
+                    if (sac_sz > 0 && sac_end <= rlen &&
+                        (u64)sac_off + sac_sz <= aci0_sz) {
                         static const char* const k_legacy_svcs[] = {
                             "nvdrv", "vi:u", "audren:u", "audout:u", "audin:u",
                             "pcm", "mm:u", "bsdcfg", "ngct:u"
@@ -127,12 +128,17 @@ void nupCollectRuntimeCaps(NupRuntimeCapabilities* caps, NupArchive* nup,
 
     caps->platform_stack_match = (caps->donor_is_switch1 == caps->target_is_switch1);
 
-    if (mods) {
+    if (mods && mods->count > MAX_LOADED_MODULES) {
+        nupLogf("[caps] module count %u exceeds %u, skipping module scan\n",
+                mods->count, (u32)MAX_LOADED_MODULES);
+    } else if (mods) {
         for (u32 m = 0; m < mods->count; m++) {
             const LoadedModule* mod = &mods->mods[m];
             if (strcmp(mod->name, "compat1") == 0) caps->has_compat1 = true;
             if (strcmp(mod->name, "compat2") == 0) caps->has_compat2 = true;
-            const u32 fw = mod->nso_base ? *(const u32*)(uintptr_t)mod->nso_base : 0;
+            u32 fw = 0;
+            if (mod->nso_base && mod->total_size >= sizeof(fw))
+                memcpy(&fw, (const void*)(uintptr_t)mod->nso_base, sizeof(fw));
             if (fw == 1 && mod->module_object_off) caps->has_modobj20 = true;
         }
         const u64 s5 = elfFindSymbolSkipCompat1(mods, "_ZN2nn4init5StartEmmPFvvES2_S2_");
