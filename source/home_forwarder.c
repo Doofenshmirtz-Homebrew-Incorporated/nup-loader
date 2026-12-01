@@ -975,6 +975,20 @@ typedef struct {
     u8 pad[7];
 } HomeIdsRecord;
 
+// Ensure hosversion is populated so libounce's [2.0.0+] NCM wrappers don't return 0x4b59
+static void home_ensure_hosversion(void) {
+    if (hosversionGet() == 0) {
+        if (R_SUCCEEDED(setsysInitialize())) {
+            SetSysFirmwareVersion fw = {};
+            if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw)))
+                hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+            setsysExit();
+        }
+        if (hosversionGet() == 0)
+            hosversionSet(MAKEHOSVERSION(23, 0, 1));
+    }
+}
+
 Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
                             char* out_msg, size_t out_msg_sz) {
     if (!sd || !entry || !entry->title_id || !entry->path[0]) {
@@ -1075,17 +1089,7 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         goto cleanup;
     }
 
-    // Ensure hosversion is populated so libounce's [2.0.0+] NCM wrappers don't return 0x4b59
-    if (hosversionGet() == 0) {
-        if (R_SUCCEEDED(setsysInitialize())) {
-            SetSysFirmwareVersion fw = {};
-            if (R_SUCCEEDED(setsysGetFirmwareVersion(&fw)))
-                hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
-            setsysExit();
-        }
-        if (hosversionGet() == 0)
-            hosversionSet(MAKEHOSVERSION(23, 0, 1));
-    }
+    home_ensure_hosversion();
 
     // Install into NCM (try SdCard first; fall back to BuiltInUser on non-Express SD cards)
     rc = ncmInitialize();
@@ -1245,6 +1249,92 @@ cleanup:
     return rc;
 }
 
+// The .ids file sits on the SD card, so it is checked against what homeForwarderInstall writes:
+// the forwarder's own meta key and a user storage. Anything else is never touched.
+static bool home_ids_valid(const HomeIdsRecord* ids, u64 title_id, NcmStorageId* out_st) {
+    if (ids->meta_key.id != title_id || ids->meta_key.version != 0 ||
+        ids->meta_key.type != NcmContentMetaType_Application ||
+        ids->meta_key.install_type != NcmContentInstallType_Full)
+        return false;
+    if (ids->storage_id == 0 || ids->storage_id == NcmStorageId_SdCard)
+        *out_st = NcmStorageId_SdCard;
+    else if (ids->storage_id == NcmStorageId_BuiltInUser)
+        *out_st = NcmStorageId_BuiltInUser;
+    else
+        return false;
+    return true;
+}
+
+// The header build_pfs0_nca / build_romfs_nca write: NCA3, this title, sdk 0x00140500, and one
+// section stored without encryption. The check needs the console's header key, and a retail NCA
+// (encrypted section, other sdk) never decrypts to it, whatever key the SD card supplies.
+typedef struct {
+    u8 content_type;
+    u8 fs_type;
+    u8 hash_type;
+} HomeNcaKind;
+
+static const HomeNcaKind k_home_prog = { 0, 1, 2 };
+static const HomeNcaKind k_home_meta = { 1, 1, 2 };
+static const HomeNcaKind k_home_ctrl = { 2, 0, 3 };
+
+// 1: our forwarder's NCA; 0: absent; -1: present but not ours; -2: could not be checked.
+static int home_nca_state(NcmContentStorage* cs, const u8 key[32], const u8 id[16],
+                          u64 title_id, const HomeNcaKind* kind) {
+    NcmContentId cid = {};
+    memcpy(&cid, id, 16);
+    bool has = false;
+    if (R_FAILED(ncmContentStorageHas(cs, &has, &cid)))
+        return -2;
+    if (!has)
+        return 0;
+    u8 hdr[0x600];
+    if (R_FAILED(ncmContentStorageReadContentIdFile(cs, hdr, sizeof(hdr), &cid, 0)))
+        return -2;
+    Aes128XtsContext xts;
+    aes128XtsContextCreate(&xts, key, key + 16, false);
+    for (u64 s = 0; s < sizeof(hdr) / 0x200; s++) {
+        aes128XtsContextResetSector(&xts, s, true);
+        aes128XtsDecrypt(&xts, hdr + s * 0x200, hdr + s * 0x200, 0x200);
+    }
+    u64 tid = 0;
+    u32 sdk = 0;
+    memcpy(&tid, hdr + 0x210, 8);
+    memcpy(&sdk, hdr + 0x21c, 4);
+    const u8* fsh = hdr + 0x400;
+    const bool ours = memcmp(hdr + 0x200, "NCA3", 4) == 0 && hdr[0x205] == kind->content_type &&
+                      tid == title_id && sdk == 0x00140500u && fsh[0x02] == kind->fs_type &&
+                      fsh[0x03] == kind->hash_type && fsh[0x04] == 1;
+    return ours ? 1 : -1;
+}
+
+static bool home_cid_listed(const NcmContentInfo* infos, s32 count, const u8 cid[16], u8 type) {
+    for (s32 i = 0; i < count; i++) {
+        if (infos[i].content_type == type && memcmp(infos[i].content_id.c, cid, 16) == 0)
+            return true;
+    }
+    return false;
+}
+
+// The NS record may be deleted only if it holds nothing but the forwarder's own meta.
+// 1: it does; 0: it lists nothing; -1: it holds something else; -2: it could not be listed.
+static int home_ns_record_state(u64 title_id, NcmStorageId st) {
+    NsApplicationContentMetaStatus list[8] = {};
+    s32 n = 0;
+    if (R_FAILED(nsListApplicationContentMetaStatus(title_id, 0, list, 8, &n)))
+        return -2;
+    if (n == 0)
+        return 0;
+    if (n < 0 || n > 8)
+        return -1;
+    for (s32 i = 0; i < n; i++) {
+        if (list[i].application_id != title_id || list[i].version != 0 ||
+            list[i].meta_type != NcmContentMetaType_Application || list[i].storageID != (u8)st)
+            return -1;
+    }
+    return 1;
+}
+
 Result homeForwarderRemove(FsFileSystem* sd, u64 title_id,
                            char* out_msg, size_t out_msg_sz) {
     if (!sd || !title_id || !homeForwarderIsInstalled(sd, title_id)) {
@@ -1261,50 +1351,142 @@ Result homeForwarderRemove(FsFileSystem* sd, u64 title_id,
     const bool have_ids = sd_read_file_alloc(sd, ipath, &idbuf, &idsz, sizeof(HomeIdsRecord)) &&
                           idsz == sizeof(HomeIdsRecord);
 
-    Result rc = nsInitialize();
-    if (R_SUCCEEDED(rc)) {
-        Service am = {};
-        rc = nsGetApplicationManagerInterface(&am);
+    // Nothing is removed until the forwarder is proven ours; the markers stay on any failure, and
+    // a later try resumes (no meta record left: only our own NCAs still present are deleted).
+    const HomeIdsRecord* ids = (const HomeIdsRecord*)idbuf;
+    NcmStorageId st = NcmStorageId_SdCard;
+    u8 key[32] = {};
+    if (!have_ids || !home_ids_valid(ids, title_id, &st)) {
+        free(idbuf);
+        set_msg(out_msg, out_msg_sz, "HOME remove: %016llx.ids missing or not this forwarder's",
+                (unsigned long long)title_id);
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+    if (!load_header_key(sd, key)) {
+        free(idbuf);
+        set_msg(out_msg, out_msg_sz, "HOME remove: header_key not found in /switch/prod.keys");
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+
+    home_ensure_hosversion();
+    Result rc = ncmInitialize();
+    if (R_FAILED(rc)) {
+        free(idbuf);
+        set_msg(out_msg, out_msg_sz, "HOME remove: ncmInit failed 0x%x", rc);
+        return rc;
+    }
+    NcmContentMetaDatabase db = {};
+    NcmContentStorage cs = {};
+    bool db_open = false, cs_open = false, has_meta = false;
+    NcmContentInfo infos[8] = {};
+    s32 info_cnt = 0;
+    const char* why = NULL;
+    rc = ncmOpenContentMetaDatabase(&db, st);
+    db_open = R_SUCCEEDED(rc);
+    if (R_SUCCEEDED(rc))
+        rc = ncmContentMetaDatabaseHas(&db, &has_meta, &ids->meta_key);
+    if (R_SUCCEEDED(rc) && has_meta) {
+        s32 written = 0;
+        rc = ncmContentMetaDatabaseListContentInfo(&db, &written, infos, 8, &ids->meta_key, 0);
+        if (R_SUCCEEDED(rc) && (written <= 0 || written > 8))
+            why = "meta record lists no contents";
+        else if (R_SUCCEEDED(rc))
+            info_cnt = written;
+    }
+    if (R_SUCCEEDED(rc) && !why) {
+        rc = ncmOpenContentStorage(&cs, st);
+        cs_open = R_SUCCEEDED(rc);
+    }
+    // Each NCA named by the .ids (and, while the meta record exists, listed by it under the same
+    // type) is checked before anything changes: absent is fine, ours is deleted, anything else
+    // stops the removal.
+    const u8* cids[3] = { ids->prog_id, ids->ctrl_id, ids->meta_id };
+    const HomeNcaKind* kinds[3] = { &k_home_prog, &k_home_ctrl, &k_home_meta };
+    static const u8 types[3] = { NcmContentType_Program, NcmContentType_Control, NcmContentType_Meta };
+    bool del[3] = { false, false, false };
+    if (R_SUCCEEDED(rc) && !why && has_meta &&
+        !home_cid_listed(infos, info_cnt, ids->prog_id, NcmContentType_Program))
+        why = "installed title is not a nup-loader forwarder";
+    for (int i = 0; i < 3 && R_SUCCEEDED(rc) && !why; i++) {
+        if (has_meta && !home_cid_listed(infos, info_cnt, cids[i], types[i]))
+            continue;
+        const int state = home_nca_state(&cs, key, cids[i], title_id, kinds[i]);
+        if (state == -2)
+            why = "could not read an installed NCA (try again)";
+        else if (state == -1)
+            why = "installed title is not a nup-loader forwarder";
+        else if (state == 0 && i == 0 && has_meta)
+            why = "the forwarder's Program NCA is missing";
+        else
+            del[i] = state == 1;
+    }
+    int ns_state = 0;
+    if (R_SUCCEEDED(rc) && !why && has_meta) {
+        rc = nsInitialize();
         if (R_SUCCEEDED(rc)) {
-            rc = ns_delete_record(&am, title_id);
-            ns_invalidate_control(&am, title_id);
-            serviceClose(&am);
-        }
-        nsExit();
-    }
-
-    if (have_ids && R_SUCCEEDED(ncmInitialize())) {
-        const HomeIdsRecord* ids = (const HomeIdsRecord*)idbuf;
-        const NcmStorageId st = ids->storage_id ? (NcmStorageId)ids->storage_id : NcmStorageId_SdCard;
-        NcmContentStorage cs = {};
-        NcmContentMetaDatabase db = {};
-        if (R_SUCCEEDED(ncmOpenContentMetaDatabase(&db, st))) {
-            bool has = false;
-            if (R_SUCCEEDED(ncmContentMetaDatabaseHas(&db, &has, &ids->meta_key)) && has) {
-                ncmContentMetaDatabaseRemove(&db, &ids->meta_key);
-                ncmContentMetaDatabaseCommit(&db);
+            ns_state = home_ns_record_state(title_id, st);
+            if (ns_state == -2)
+                why = "could not list the NS record (try again)";
+            else if (ns_state == -1)
+                why = "NS record holds contents other than the forwarder";
+            if (ns_state > 0) {
+                Service am = {};
+                rc = nsGetApplicationManagerInterface(&am);
+                if (R_SUCCEEDED(rc)) {
+                    rc = ns_delete_record(&am, title_id);
+                    ns_invalidate_control(&am, title_id);
+                    serviceClose(&am);
+                }
             }
-            ncmContentMetaDatabaseClose(&db);
+            nsExit();
         }
-        if (R_SUCCEEDED(ncmOpenContentStorage(&cs, st))) {
-            const u8* cids[3] = { ids->prog_id, ids->ctrl_id, ids->meta_id };
-            for (int i = 0; i < 3; i++) {
-                NcmContentId cid = {};
-                memcpy(&cid, cids[i], 16);
-                bool has = false;
-                if (R_SUCCEEDED(ncmContentStorageHas(&cs, &has, &cid)) && has)
-                    ncmContentStorageDelete(&cs, &cid);
-            }
-            ncmContentStorageClose(&cs);
-        }
-        ncmExit();
     }
+    // The contents go only once the meta record that references them is gone.
+    if (R_SUCCEEDED(rc) && !why && has_meta) {
+        rc = ncmContentMetaDatabaseRemove(&db, &ids->meta_key);
+        if (R_SUCCEEDED(rc))
+            rc = ncmContentMetaDatabaseCommit(&db);
+    }
+    bool nca_failed = false;
+    if (R_SUCCEEDED(rc) && !why) {
+        for (int i = 0; i < 3; i++) {
+            if (!del[i])
+                continue;
+            NcmContentId cid = {};
+            memcpy(&cid, cids[i], 16);
+            if (R_FAILED(ncmContentStorageDelete(&cs, &cid)))
+                nca_failed = true;
+        }
+    }
+    if (cs_open) ncmContentStorageClose(&cs);
+    if (db_open) ncmContentMetaDatabaseClose(&db);
+    ncmExit();
     free(idbuf);
+    if (R_FAILED(rc) || why) {
+        if (why)
+            set_msg(out_msg, out_msg_sz, "HOME remove: %s", why);
+        else
+            set_msg(out_msg, out_msg_sz, "HOME remove: NS/NCM step failed 0x%x (try again)", rc);
+        return R_FAILED(rc) ? rc : MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+    if (nca_failed) {
+        set_msg(out_msg, out_msg_sz, "HOME remove: some NCAs could not be deleted (try again)");
+        return MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
 
-    nupRawFsDeleteFile(sd, tpath);
-    nupRawFsDeleteFile(sd, ipath);
-    nupRawFsCommit(sd);
+    // The .txt goes first: while it stays, the .ids stays too, and a retry (no meta record, no NCA
+    // left) only finishes this cleanup. A .ids left alone is unused and the next install rewrites it.
+    rc = nupRawFsDeleteFile(sd, tpath);
+    if (R_SUCCEEDED(rc))
+        rc = nupRawFsDeleteFile(sd, ipath);
+    const Result crc = nupRawFsCommit(sd);
+    if (R_SUCCEEDED(rc))
+        rc = crc;
+    if (R_FAILED(rc)) {
+        set_msg(out_msg, out_msg_sz, "HOME remove: removed, but SD marker cleanup failed 0x%x (try again)", rc);
+        return rc;
+    }
 
-    set_msg(out_msg, out_msg_sz, "Removed from HOME: %016llx (rc=0x%x)", (unsigned long long)title_id, rc);
-    return rc;
+    set_msg(out_msg, out_msg_sz, "Removed from HOME: %016llx", (unsigned long long)title_id);
+    return 0;
 }
