@@ -188,9 +188,11 @@ static bool strip_program_subdir_tail(const char* path, char* out_parent, size_t
 }
 
 Result nupOpenRaw(NupArchive* nup, FsFileSystem* sd, const char* dir_path) {
-    if (!nup || !sd || !dir_path || !dir_path[0])
+    if (!nup)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     memset(nup, 0, sizeof(*nup));
+    if (!sd || !dir_path || !dir_path[0])
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     nup->raw_sd = sd;
     if (!join_path(nup->raw_app_root, sizeof(nup->raw_app_root), dir_path, "", NULL))
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
@@ -252,22 +254,11 @@ void nupClose(NupArchive* nup) {
 }
 
 Result nupReadExefs(NupArchive* nup, const NupFileInfo* fi, u64 offset, void* dst, size_t size) {
-    if (!nup || !nup->open || !nup->raw_sd || !fi)
+    if (!nup || !nup->open || !fi)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     if (size > 0 && !dst)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     if (offset > (u64)INT64_MAX || (u64)size > (u64)INT64_MAX - offset)
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-
-    if (!memchr(nup->raw_root, '\0', sizeof(nup->raw_root)))
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-
-    const char* name_nul = (const char*)memchr(fi->name, '\0', sizeof(fi->name));
-    if (!name_nul)
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    const size_t name_len = (size_t)(name_nul - fi->name);
-    if (name_len == 0 || memchr(fi->name, '/', name_len) != NULL ||
-        strcmp(fi->name, ".") == 0 || strcmp(fi->name, "..") == 0)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     if (nup->is_nup) {
@@ -298,6 +289,19 @@ Result nupReadExefs(NupArchive* nup, const NupFileInfo* fi, u64 offset, void* ds
             return MAKERESULT(Module_Libnx, LibnxError_BadInput);
         return nupReadRaw(nup, fi->offset + offset, dst, size);
     }
+
+    if (!nup->raw_sd)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    if (!memchr(nup->raw_root, '\0', sizeof(nup->raw_root)))
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
+    const char* name_nul = (const char*)memchr(fi->name, '\0', sizeof(fi->name));
+    if (!name_nul)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    const size_t name_len = (size_t)(name_nul - fi->name);
+    if (name_len == 0 || memchr(fi->name, '/', name_len) != NULL ||
+        strcmp(fi->name, ".") == 0 || strcmp(fi->name, "..") == 0)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     char fpath[FS_MAX_PATH];
     if (!join_path(fpath, sizeof(fpath), nup->raw_root, "/exefs/", fi->name))
