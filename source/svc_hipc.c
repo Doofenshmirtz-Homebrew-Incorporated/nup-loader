@@ -129,6 +129,13 @@ static bool is_vobj(u32 id) {
     return (id & VOBJ_MASK) == VOBJ_BASE && (id - VOBJ_BASE) < VOBJ_MAX;
 }
 
+static const char* sd_dir_entry_name(const FsDirectoryEntry* e) {
+    const char* nm = e->name;
+    if (!memchr(nm, '\0', sizeof(e->name))) return NULL;
+    if (!nm[0] || strchr(nm, '/')) return NULL;
+    return nm;
+}
+
 static bool sd_dir_exists(const char* path) {
     if (!g_sd || !path || !path[0]) return false;
     u32 et = 0;
@@ -227,9 +234,12 @@ static void resolve_dlc_romfs_root(const char* sub, char* out, size_t out_sz) {
         s64 got = 0;
         bool found = false;
         while (!found && R_SUCCEEDED(nupRawDirRead(&d, &got, ents, 16)) && got > 0) {
+            if (got > 16) break;
             for (s64 i = 0; i < got; i++) {
+                const char* nm = sd_dir_entry_name(&ents[i]);
+                if (!nm) continue;
                 char mid[0x300];
-                format_sd_subpath(sub, ents[i].name, mid, sizeof(mid));
+                format_sd_subpath(sub, nm, mid, sizeof(mid));
                 format_sd_subpath(mid, "romfs", cand, sizeof(cand));
                 if (sd_dir_exists(cand)) {
                     snprintf(out, out_sz, "%s", cand);
@@ -258,11 +268,14 @@ static void scan_dlc_parent(const char* parent) {
     FsDirectoryEntry ents[16];
     s64 got = 0;
     while (R_SUCCEEDED(nupRawDirRead(&d, &got, ents, 16)) && got > 0) {
+        if (got > 16) break;
         for (s64 i = 0; i < got; i++) {
-            const int idx = parse_dlc_index(ents[i].name);
+            const char* nm = sd_dir_entry_name(&ents[i]);
+            if (!nm) continue;
+            const int idx = parse_dlc_index(nm);
             if (idx <= 0) continue;
             char sub[0x300], romsub[0x300];
-            format_sd_subpath(parent, ents[i].name, sub, sizeof(sub));
+            format_sd_subpath(parent, nm, sub, sizeof(sub));
             resolve_dlc_romfs_root(sub, romsub, sizeof(romsub));
             add_dlc_slot(idx, romsub);
         }
@@ -457,16 +470,22 @@ static void build_romfs_with_mods(VfsRomfs* dst, const char* rom_root,
             FsDirectoryEntry pents[12];
             s64 pgot = 0;
             while (pcnt < 12 && R_SUCCEEDED(nupRawDirRead(&pdir, &pgot, pents, 12)) && pgot > 0) {
+                if (pgot > 12) break;
                 for (s64 i = 0; i < pgot && pcnt < 12; i++) {
-                    const char* nm = pents[i].name;
-                    if (!nm[0] || nm[0] == '.' || nm[0] == '_')
+                    const char* nm = sd_dir_entry_name(&pents[i]);
+                    if (!nm || nm[0] == '.' || nm[0] == '_')
+                        continue;
+                    const size_t nlen = strlen(nm);
+                    if (nlen >= sizeof(pnames[0]))
                         continue;
                     char dis[0x240];
-                    snprintf(dis, sizeof(dis), "%s/%s/.disabled", packs_dir, nm);
+                    const int dn = snprintf(dis, sizeof(dis), "%s/%s/.disabled", packs_dir, nm);
+                    if (dn < 0 || (size_t)dn >= sizeof(dis))
+                        continue;
                     u32 det = 0;
                     if (R_SUCCEEDED(nupRawFsGetEntryType(g_sd, dis, &det)) && det == FsDirEntryType_File)
                         continue;
-                    snprintf(pnames[pcnt++], sizeof(pnames[0]), "%.63s", nm);
+                    memcpy(pnames[pcnt++], nm, nlen + 1);
                 }
             }
             serviceClose(&pdir.s);
