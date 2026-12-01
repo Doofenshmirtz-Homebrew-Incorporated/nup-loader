@@ -86,6 +86,13 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
     const u32 slot_vaddr = dm + slot_in_data;
     const u32 new_bss = 0u;
 
+    // text_raw holds page_align32(ts) + 0x1000 bytes, and slot_vaddr is encoded in an
+    // ADRP/LDR pair in every thunk: both 32-bit computations must not wrap.
+    const u64 text_span64 = (((u64)ts + 0xFFFull) & ~0xFFFull) + 0x1000ull;
+    if (text_span64 > 0xFFFFFFFFull ||
+        (u64)dm + slot_in_data + sizeof(NupSvcHookSlot) > 0xFFFFFFFFull)
+        return false;
+
     u8* text_raw = (u8*)calloc(1, page_align32(ts) + 0x1000u);
     u8* ro_raw   = (u8*)calloc(1, rs ? rs : 1);
     u8* data_raw = (u8*)calloc(1, new_ds);
@@ -144,6 +151,20 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
     };
     memcpy(data_raw + slot_in_data, &slot, sizeof(slot));
 
+    // The thunks must fit in text_raw and in the .text slack, and the 32-bit header
+    // offsets derived from them must not wrap: otherwise the thunks overflow the
+    // buffer or the rebuilt NSO segments overlap and the package is truncated.
+    const u64 thunk_bytes64 = (u64)svc_cnt * 44u;
+    const u64 new_ts64 = (u64)slack_start + thunk_bytes64;
+    const u64 new_rf64 = 0x100ull + new_ts64;
+    const u64 new_df64 = new_rf64 + rs;
+    const u64 total = new_df64 + new_ds;
+    if (slack_start < ts || new_ts64 > rm || new_ts64 > text_span64 ||
+        new_df64 > 0xFFFFFFFFull || total > 0xFFFFFFFFull) {
+        free(text_raw); free(ro_raw); free(data_raw);
+        return false;
+    }
+
     // Patch every svc #n in .text -> 11-instruction ASLR-safe thunk using ADRP+LDR to slot_vaddr+16
     u32 idx = 0;
     for (u32 off = 0; off + 4 <= ts; off += 4) {
@@ -185,11 +206,10 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
         memcpy(text_raw + off, &b_insn, 4);
     }
 
-    const u32 new_ts = slack_start + thunk_bytes;
+    const u32 new_ts = (u32)new_ts64;
     const u32 new_tf = 0x100u;
-    const u32 new_rf = new_tf + new_ts;
-    const u32 new_df = new_rf + rs;
-    const u64 total = (u64)new_df + new_ds;
+    const u32 new_rf = (u32)new_rf64;
+    const u32 new_df = (u32)new_df64;
 
     u8* nso = (u8*)malloc((size_t)total);
     if (!nso) {
