@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +22,7 @@
 #include "ui.h"
 #include "vfs_romfs.h"
 
-#define NUP_BUILD_TAG "0325-cap55"
+#define NUP_BUILD_TAG "0325-cap62"
 
 static bool g_romfs_ui_printed = false;
 
@@ -197,10 +198,12 @@ static u32 read_pfs0_npdm_sysres(FsFileSystem* sd, const char* path) {
     return sysres;
 }
 
-static u32 read_target_sysres(FsFileSystem* sd, const NupEntry* entry) {
-    if (!sd || !entry) return 0;
+static bool read_target_npdm(FsFileSystem* sd, const NupEntry* entry,
+                             u8* buf, size_t buf_sz, u32* out_sz) {
+    if (out_sz) *out_sz = 0;
+    if (!sd || !entry || !buf || buf_sz < 0x80) return false;
     const size_t base_len = strnlen(entry->path, sizeof(entry->path));
-    if (base_len == 0 || base_len >= sizeof(entry->path)) return 0;
+    if (base_len == 0 || base_len >= sizeof(entry->path)) return false;
     static const char* const suffixes[2] = { "/game/exefs/main.npdm", "/exefs/main.npdm" };
     for (int i = 0; i < 2; i++) {
         const size_t suf_len = strlen(suffixes[i]);
@@ -210,19 +213,44 @@ static u32 read_target_sysres(FsFileSystem* sd, const NupEntry* entry) {
         memcpy(p, entry->path, base_len);
         memcpy(p + base_len, suffixes[i], suf_len + 1);
         FsFile f = {};
-        if (R_SUCCEEDED(nupRawFsOpenFile(sd, p, FsOpenMode_Read, &f))) {
-            u8 meta[0x20] = {};
-            u64 got = 0;
-            u32 sysres = 0;
-            if (R_SUCCEEDED(fsFileRead(&f, 0, meta, sizeof(meta), FsReadOption_None, &got)) &&
-                got == sizeof(meta) && memcmp(meta, "META", 4) == 0) {
-                memcpy(&sysres, meta + 0x14, 4);
-            }
-            fsFileClose(&f);
-            return sysres;
+        if (R_FAILED(nupRawFsOpenFile(sd, p, FsOpenMode_Read, &f)))
+            continue;
+        s64 sz = 0;
+        u64 got = 0;
+        const bool ok = R_SUCCEEDED(nupRawFileGetSize(&f, &sz)) &&
+                        sz >= 0x80 && sz <= (s64)buf_sz &&
+                        R_SUCCEEDED(nupRawFileRead(&f, 0, buf, (u64)sz, &got)) &&
+                        got == (u64)sz && memcmp(buf, "META", 4) == 0;
+        fsFileClose(&f);
+        if (ok) {
+            if (out_sz) *out_sz = (u32)sz;
+            return true;
         }
     }
-    return 0;
+    return false;
+}
+
+static u32 read_target_sysres(FsFileSystem* sd, const NupEntry* entry) {
+    static u8 npdm[0x2000];
+    u32 sz = 0;
+    if (!read_target_npdm(sd, entry, npdm, sizeof(npdm), &sz) || sz < 0x18)
+        return 0;
+    u32 sysres = 0;
+    memcpy(&sysres, npdm + 0x14, 4);
+    return sysres;
+}
+
+static NupTargetStack probe_target_stack(FsFileSystem* sd, const NupEntry* entry) {
+    const NupTargetStack tid_stack = entry ? nupTargetStackFromTitleId(entry->title_id)
+                                           : NUP_STACK_UNKNOWN;
+    if (tid_stack != NUP_STACK_UNKNOWN)
+        return tid_stack;
+
+    static u8 npdm[0x2000];
+    u32 sz = 0;
+    if (read_target_npdm(sd, entry, npdm, sizeof(npdm), &sz))
+        return nupNpdmDetectStack(npdm, sz);
+    return NUP_STACK_UNKNOWN;
 }
 
 static u32 query_title_sysres(FsFileSystem* sd, Handle ldr_root, u64 tid, u8 storage_id, u8 attr) {
@@ -409,6 +437,169 @@ static u64 find_matching_donor(FsFileSystem* sd, Handle hen_sm, bool want_sw1, u
     return chosen ? chosen : fallback;
 }
 
+static void log_policy_diag(FsFileSystem* sd, const char* fmt, ...) {
+    if (!sd || !fmt) return;
+    char buf[0x200];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    nupLogf("%s", buf);
+    nupRawFsCreateDir(sd, "/kaihen");
+    nupRawFsCreateDir(sd, "/kaihen/logs");
+    const char* p = "/kaihen/logs/policy_cache.log";
+    u32 et = 0;
+    if (R_FAILED(nupRawFsGetEntryType(sd, p, &et)) || et != FsDirEntryType_File)
+        nupRawFsCreateFile(sd, p, 0, 0);
+    FsFile f = {};
+    if (R_SUCCEEDED(nupRawFsOpenFile(sd, p, FsOpenMode_Write | FsOpenMode_Append, &f))) {
+        s64 sz = 0;
+        nupRawFileGetSize(&f, &sz);
+        nupRawFileSetSize(&f, sz + n);
+        nupRawFileWrite(&f, sz, buf, (u64)n, FsWriteOption_Flush);
+        fsFileClose(&f);
+    }
+}
+
+static bool ensure_donor_policy_cached(FsFileSystem* sd, u64 donor, bool want_sw1) {
+    if (!sd || !donor) return false;
+    char pol_path[0x80];
+    snprintf(pol_path, sizeof(pol_path), "/kaihen/bin/policy/%016llx.nsp", (unsigned long long)donor);
+    const u32 min_sysres = want_sw1 ? 0x4000000u : 0x6000000u;
+    const u32 existing = read_pfs0_npdm_sysres(sd, pol_path);
+    if (existing >= min_sysres)
+        return true;
+
+    Handle ldr_root = INVALID_HANDLE;
+    Result rc_ro = 0, rc_hen = 0, rc_ldr = 0;
+    {
+        Service ro = {}, hen = {};
+        rc_ro = kaihenGetRoSession(&ro);
+        if (R_SUCCEEDED(rc_ro)) {
+            rc_hen = kaihenOpenHomebrewSession(&ro, &hen);
+            if (R_SUCCEEDED(rc_hen)) {
+                rc_ldr = henGetLoaderRoot(&hen, &ldr_root);
+                serviceClose(&hen);
+            }
+            serviceClose(&ro);
+        }
+    }
+    if (ldr_root == INVALID_HANDLE) {
+        log_policy_diag(sd, "[policy] donor=%016llx ldr_root failed (ro=0x%x hen=0x%x ldr=0x%x)\n",
+                        (unsigned long long)donor, rc_ro, rc_hen, rc_ldr);
+        return false;
+    }
+
+    static const u8 storages[3] = {
+        NcmStorageId_SdCard,
+        NcmStorageId_BuiltInUser,
+        NcmStorageId_GameCard,
+    };
+    const u8 attr = want_sw1 ? 0u : 1u;
+    static u8 npdm_buf[0x2000];
+    u32 npdm_sz = 0;
+    Result last_open_rc = 0;
+
+    Service loader = {};
+    serviceCreate(&loader, ldr_root);
+    loader.own_handle = 0;
+    for (int s = 0; s < 3 && !npdm_sz; s++) {
+        const struct {
+            u8 attributes;
+            u8 storage_id;
+            u64 program_id;
+        } req = { attr, storages[s], donor };
+        u8 code_info[0x1a4] = {};
+        FsFileSystem code_fs = {};
+        last_open_rc = serviceDispatchIn(&loader, 0, req,
+            .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+            .buffers = {{code_info, sizeof(code_info)}},
+            .out_num_objects = 1,
+            .out_objects = &code_fs.s);
+        if (R_SUCCEEDED(last_open_rc)) {
+            FsFile f = {};
+            Result frc = nupRawFsOpenFile(&code_fs, "/main.npdm", FsOpenMode_Read, &f);
+            if (R_SUCCEEDED(frc)) {
+                s64 sz = 0;
+                u64 got = 0;
+                if (R_SUCCEEDED(nupRawFileGetSize(&f, &sz)) && sz >= 0x80 && sz <= (s64)sizeof(npdm_buf) &&
+                    R_SUCCEEDED(nupRawFileRead(&f, 0, npdm_buf, (u64)sz, &got)) &&
+                    got == (u64)sz) {
+                    npdm_sz = (u32)sz;
+                }
+                fsFileClose(&f);
+            } else {
+                last_open_rc = frc;
+            }
+            fsFsClose(&code_fs);
+        }
+    }
+    svcCloseHandle(ldr_root);
+
+    if (npdm_sz < 0x80 || memcmp(npdm_buf, "META", 4) != 0) {
+        log_policy_diag(sd, "[policy] donor=%016llx read main.npdm failed (sz=%u rc=0x%x)\n",
+                        (unsigned long long)donor, npdm_sz, last_open_rc);
+        return false;
+    }
+    const u8 flags0 = npdm_buf[0x0c];
+    const bool is64 = (flags0 & 1u) != 0;
+    const u8 as_type = (flags0 >> 1) & 7u;
+    if (!is64 || (as_type != 3u && as_type != 4u)) {
+        log_policy_diag(sd, "[policy] donor=%016llx skip non-64/39-42bit (flags0=0x%02x)\n",
+                        (unsigned long long)donor, flags0);
+        return false;
+    }
+    u32 sysres = 0;
+    memcpy(&sysres, npdm_buf + 0x14, 4);
+    if (sysres >= min_sysres)
+        return true;
+    sysres = min_sysres;
+    memcpy(npdm_buf + 0x14, &sysres, 4);
+    u32 stack = 0;
+    memcpy(&stack, npdm_buf + 0x1c, 4);
+    if (stack < 0x100000u) {
+        stack = 0x100000u;
+        memcpy(npdm_buf + 0x1c, &stack, 4);
+    }
+
+    nupRawFsCreateDir(sd, "/kaihen");
+    nupRawFsCreateDir(sd, "/kaihen/bin");
+    nupRawFsCreateDir(sd, "/kaihen/bin/policy");
+
+    enum { BASE_HDR = 16 + 24, HDR_SZ = 64, NAMES_SZ = HDR_SZ - BASE_HDR };
+    u8 hdr[HDR_SZ] = {};
+    memcpy(hdr, "PFS0", 4);
+    const u32 cnt = 1, names_sz = NAMES_SZ;
+    const u64 p_sz = npdm_sz;
+    memcpy(hdr + 4, &cnt, 4);
+    memcpy(hdr + 8, &names_sz, 4);
+    memcpy(hdr + 16 + 8, &p_sz, 8);
+    memcpy(hdr + BASE_HDR, "main.npdm", sizeof("main.npdm"));
+
+    const s64 total_sz = (s64)HDR_SZ + (s64)npdm_sz;
+    nupRawFsDeleteFile(sd, pol_path);
+    Result crc = nupRawFsCreateFile(sd, pol_path, total_sz, 0);
+    if (R_FAILED(crc)) {
+        log_policy_diag(sd, "[policy] create %s failed rc=0x%x\n", pol_path, crc);
+        return false;
+    }
+    FsFile out = {};
+    Result orc = nupRawFsOpenFile(sd, pol_path, FsOpenMode_Write, &out);
+    if (R_FAILED(orc)) {
+        log_policy_diag(sd, "[policy] open %s failed rc=0x%x\n", pol_path, orc);
+        return false;
+    }
+    Result w1 = nupRawFileWrite(&out, 0, hdr, HDR_SZ, FsWriteOption_None);
+    Result w2 = nupRawFileWrite(&out, HDR_SZ, npdm_buf, npdm_sz, FsWriteOption_Flush);
+    fsFileClose(&out);
+    nupRawFsCommit(sd);
+    log_policy_diag(sd, "[policy] wrote %s (sz=%lld sysres=0x%x w1=0x%x w2=0x%x)\n",
+                    pol_path, (long long)total_sz, sysres, w1, w2);
+    return R_SUCCEEDED(w1) && R_SUCCEEDED(w2);
+}
+
 static Result try_auto_donor_pivot(FsFileSystem* sd, Handle hen_sm,
                                    const NupEntry* entry, bool trace_mode,
                                    bool want_sw1, bool native_boot,
@@ -428,6 +619,10 @@ static Result try_auto_donor_pivot(FsFileSystem* sd, Handle hen_sm,
                      want_sw1 ? "Switch 1" : "Switch 2");
         return MAKERESULT(Module_Libnx, LibnxError_NotFound);
     }
+
+    // Ensure donor's boosted Mount #1 policy PFS0 exists on SD BEFORE launching donor,
+    // so the very first launch already gets 64 MiB (Sw1) / 96 MiB (Sw2) sysres + VAM.
+    ensure_donor_policy_cached(sd, donor, want_sw1);
 
     if (!native_boot) {
         Result wrc = nupUiWriteAutolaunchOnce(sd, entry->path, trace_mode);
@@ -691,7 +886,8 @@ static Result audit_nup(const NupEntry* entry, char* out_status, size_t out_stat
         return rc;
     }
 
-    elfAttachSwitch1Compat(&audit_mods, sel_tid);
+    elfAttachSwitch1Compat(&audit_mods, sel_tid,
+                           probe_target_stack(&g_sd, entry) == NUP_STACK_SWITCH1);
     NupRuntimeCapabilities caps = {};
     nupCollectRuntimeCaps(&caps, &g_nup, exefs, exefs_count, &audit_mods, sel_tid);
     nupLogRuntimeCaps(&caps);
@@ -778,11 +974,28 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
             entry->path, (unsigned long long)entry->title_id);
     if (hold_l_vanilla)
         nupLogf("[mods] Hold-L detected: vanilla boot (all LayeredFS/ExeFS/IPS mods skipped)\n");
+    {
+        const bool mods_enabled = (eff_vfs_flags & NUPVFS_FLAG_MODS) != 0;
+        char mod_root[0x100];
+        snprintf(mod_root, sizeof(mod_root), "/kaihen/mods/%016llx",
+                 (unsigned long long)entry->title_id);
+        nupLogf("[mods] LayeredFS %s (flags=0x%x source=%s root='%s')\n",
+                mods_enabled ? "ENABLED" : "DISABLED",
+                eff_vfs_flags,
+                hold_l_vanilla ? "Hold-L vanilla" : (vfs_active ? "nupvfs settings" : "local fallback"),
+                mod_root);
+    }
+
+    const NupTargetStack target_stack = probe_target_stack(&g_sd, entry);
+    nupLogf("[stack] target=%016llx class=%s\n", (unsigned long long)entry->title_id,
+            target_stack == NUP_STACK_SWITCH1 ? "Switch1" :
+            target_stack == NUP_STACK_SWITCH2 ? "Switch2" : "unknown");
 
     if (vfs_active && (vfs_info.flags & NUPVFS_FLAG_NATIVE)) {
+        nupLogf("[mods] Native Loader path selected: pack ExeFS overlays are not applied by this path\n");
         char msg[0x100] = {};
         if (R_SUCCEEDED(nupArmNativeLoaderBoot(&g_sd, entry, msg, sizeof(msg)))) {
-            const bool want_sw1 = ((entry->title_id >> 56) == 0x01u);
+            const bool want_sw1 = (target_stack == NUP_STACK_SWITCH1);
             try_auto_donor_pivot(&g_sd, hen_sm, entry, trace_mode, want_sw1, true, headless, msg, sizeof(msg));
             nupLogClose();
             if (vfs_h != INVALID_HANDLE) svcCloseHandle(vfs_h);
@@ -795,8 +1008,8 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     {
         u64 host_tid = 0;
         svcGetInfo(&host_tid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
-        const bool target_is_sw1 = ((entry->title_id >> 56) == 0x01u);
-        const bool target_is_sw2 = ((entry->title_id >> 56) == 0x04u);
+        const bool target_is_sw1 = (target_stack == NUP_STACK_SWITCH1);
+        const bool target_is_sw2 = (target_stack == NUP_STACK_SWITCH2);
         const bool host_is_sw1   = ((host_tid >> 56) == 0x01u);
         const bool host_is_sw2   = ((host_tid >> 56) == 0x04u);
         if ((target_is_sw1 && !host_is_sw1) || (target_is_sw2 && !host_is_sw2)) {
@@ -837,6 +1050,7 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
             svcGetInfo(&host_sysres, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
             const u32 target_sysres = read_target_sysres(&g_sd, entry);
             if (target_sysres > 0 && host_sysres < target_sysres) {
+                ensure_donor_policy_cached(&g_sd, host_tid, target_is_sw1);
                 char pol[0x80];
                 snprintf(pol, sizeof(pol), "/kaihen/bin/policy/%016llx.nsp", (unsigned long long)host_tid);
                 const u32 host_cached_sr = read_pfs0_npdm_sysres(&g_sd, pol);
@@ -918,7 +1132,7 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     nupLogFlush();
 
     const u64 sel_tid = g_nup.title_id ? g_nup.title_id : entry->title_id;
-    elfAttachSwitch1Compat(&g_mods, sel_tid);
+    elfAttachSwitch1Compat(&g_mods, sel_tid, target_stack == NUP_STACK_SWITCH1);
     NupRuntimeCapabilities caps = {};
     nupCollectRuntimeCaps(&caps, &g_nup, exefs, exefs_count, &g_mods, sel_tid);
     if (trace_mode) {
@@ -1157,7 +1371,7 @@ int main(int argc, char** argv) {
                     henGetServiceManager(&hen, &hen_sm);
                     serviceClose(&hen);
                 }
-                const bool want_sw1 = ((g_entries[g_cursor].title_id >> 56) == 0x01u);
+                const bool want_sw1 = (probe_target_stack(&g_sd, &g_entries[g_cursor]) == NUP_STACK_SWITCH1);
                 const Result prc = try_auto_donor_pivot(&g_sd, hen_sm, &g_entries[g_cursor],
                                                         false, want_sw1, true, false,
                                                         status, sizeof(status));

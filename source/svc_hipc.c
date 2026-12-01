@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "svc_hipc.h"
+#include "caps.h"
 #include "elf_loader.h"
 #include "log.h"
 #include "nupvfs_proto.h"
@@ -502,8 +503,14 @@ static void build_romfs_with_mods(VfsRomfs* dst, const char* rom_root,
     char mod1[0x300] = {}, mod2[0x300] = {};
     const char* overlays[NUPVFS_MAX_LAYERS];
     int ov_cnt = 0;
-    if (upd_overlay && upd_overlay[0] && ov_cnt < (int)NUPVFS_MAX_LAYERS - 1)
+    nupLogf("[mods] RomFS build base='%s' prog=%u enabled=%d update_overlay='%s'\n",
+            rom_root ? rom_root : "", (unsigned)prog_idx,
+            (g_vfs_flags & NUPVFS_FLAG_MODS) ? 1 : 0,
+            upd_overlay ? upd_overlay : "");
+    if (upd_overlay && upd_overlay[0] && ov_cnt < (int)NUPVFS_MAX_LAYERS - 1) {
         overlays[ov_cnt++] = upd_overlay;
+        nupLogf("[mods] RomFS overlay += '%s'\n", upd_overlay);
+    }
     if (g_title_id && (g_vfs_flags & NUPVFS_FLAG_MODS)) {
         // 1. Named mod packs in /kaihen/mods/<tid>/packs/<name>/ (alphabetical, skip '_' or '.disabled')
         char packs_dir[0x100];
@@ -523,41 +530,57 @@ static void build_romfs_with_mods(VfsRomfs* dst, const char* rom_root,
                     char dis[0x240];
                     snprintf(dis, sizeof(dis), "%s/%s/.disabled", packs_dir, nm);
                     u32 det = 0;
-                    if (R_SUCCEEDED(nupRawFsGetEntryType(g_sd, dis, &det)) && det == FsDirEntryType_File)
+                    if (R_SUCCEEDED(nupRawFsGetEntryType(g_sd, dis, &det)) && det == FsDirEntryType_File) {
+                        nupLogf("[mods] RomFS pack disabled by .disabled: '%s/%s'\n", packs_dir, nm);
                         continue;
+                    }
                     snprintf(pnames[pcnt++], sizeof(pnames[0]), "%.63s", nm);
                 }
             }
             serviceClose(&pdir.s);
             if (pcnt > 1)
                 qsort(pnames, (size_t)pcnt, sizeof(pnames[0]), cmp_mod_pack);
+            nupLogf("[mods] RomFS enabled pack count=%d root='%s'\n", pcnt, packs_dir);
             for (int i = 0; i < pcnt && ov_cnt < (int)NUPVFS_MAX_LAYERS - 3; i++) {
                 if (prog_idx > 0) {
                     snprintf(pack_bufs[i], sizeof(pack_bufs[i]), "%s/%s/program%d/romfs",
                              packs_dir, pnames[i], prog_idx);
                     if (sd_dir_exists(pack_bufs[i])) {
                         overlays[ov_cnt++] = pack_bufs[i];
+                        nupLogf("[mods] RomFS overlay += '%s'\n", pack_bufs[i]);
                         continue;
                     }
                 }
                 snprintf(pack_bufs[i], sizeof(pack_bufs[i]), "%s/%s/romfs", packs_dir, pnames[i]);
-                if (sd_dir_exists(pack_bufs[i]))
+                if (sd_dir_exists(pack_bufs[i])) {
                     overlays[ov_cnt++] = pack_bufs[i];
+                    nupLogf("[mods] RomFS overlay += '%s'\n", pack_bufs[i]);
+                }
             }
+        } else {
+            nupLogf("[mods] RomFS pack root missing or unreadable: '%s'\n", packs_dir);
         }
 
         // 2. Flat title mod folder (highest priority)
         if (prog_idx > 0 && ov_cnt < (int)NUPVFS_MAX_LAYERS - 1) {
             snprintf(mod1, sizeof(mod1), "/kaihen/mods/%016llx/program%d/romfs",
                      (unsigned long long)g_title_id, prog_idx);
-            if (sd_dir_exists(mod1)) overlays[ov_cnt++] = mod1;
+            if (sd_dir_exists(mod1)) {
+                overlays[ov_cnt++] = mod1;
+                nupLogf("[mods] RomFS overlay += '%s'\n", mod1);
+            }
         }
         if (ov_cnt < (int)NUPVFS_MAX_LAYERS - 1) {
             snprintf(mod2, sizeof(mod2), "/kaihen/mods/%016llx/romfs",
                      (unsigned long long)g_title_id);
-            if (sd_dir_exists(mod2)) overlays[ov_cnt++] = mod2;
+            if (sd_dir_exists(mod2)) {
+                overlays[ov_cnt++] = mod2;
+                nupLogf("[mods] RomFS overlay += '%s'\n", mod2);
+            }
         }
     }
+    nupLogf("[mods] RomFS layer count=%u (base + %d overlay(s))\n",
+            (unsigned)(ov_cnt + 1), ov_cnt);
     if (mount_romfs_via_plugin(dst, rom_root, overlays, ov_cnt, prog_idx))
         return;
     vfsRomfsBuildLayered(dst, g_sd, rom_root, overlays, ov_cnt);
@@ -2200,7 +2223,7 @@ void nupSvcHipcInit(NupArchive* nup, FsFileSystem* sd,
         memset(&g_caps, 0, sizeof(g_caps));
         g_title_id = nup ? nup->title_id : 0;
         g_caps.target_tid = g_title_id;
-        g_caps.target_is_switch1 = ((g_title_id >> 56) == 0x01);
+        g_caps.target_is_switch1 = (nupTargetStackFromTitleId(g_title_id) == NUP_STACK_SWITCH1);
         svcGetInfo(&g_caps.donor_sysres_total, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
         g_caps.vam_capable = (g_caps.donor_sysres_total > 0);
     }

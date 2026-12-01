@@ -63,11 +63,17 @@ static bool log_write_raw_locked(const char* data, size_t len) {
     if (g_log_pos < 0 || len > (size_t)(INT64_MAX - g_log_pos))
         return false;
     if (g_log_handle_open) {
-        if (R_FAILED(nupRawFileWrite(&g_log_file, g_log_pos, data, len, FsWriteOption_Flush)))
-            return false;
-        g_log_pos += (s64)len;
-        nupRawFsCommit(g_log_sd);
-        return true;
+        if (R_SUCCEEDED(nupRawFileWrite(&g_log_file, g_log_pos, data, len, FsWriteOption_Flush))) {
+            g_log_pos += (s64)len;
+            nupRawFsCommit(g_log_sd);
+            return true;
+        }
+        // The long-lived handle goes stale once the game starts hammering the
+        // same SD filesystem (first save mount is the usual point). Dropping it
+        // keeps the trace alive through open/write/close instead of going
+        // silent, which used to look like a crash with no last line.
+        serviceClose(&g_log_file.s);
+        g_log_handle_open = false;
     }
     if (!g_log_path[0])
         return false;

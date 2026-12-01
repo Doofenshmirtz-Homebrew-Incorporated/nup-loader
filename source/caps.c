@@ -14,17 +14,93 @@ static bool str_in_list(const char* s, const char* const* list, size_t count) {
     return false;
 }
 
-static void append_stack_svc(NupRuntimeCapabilities* caps, const char* svc) {
-    const size_t cur = strlen(caps->target_stack_services);
+static void append_service(char* services, size_t services_sz, const char* svc) {
+    const size_t cur = strlen(services);
     const size_t add = strlen(svc);
-    if (cur + add + 2 >= sizeof(caps->target_stack_services))
+    if (cur + add + 2 >= services_sz)
         return;
     if (cur > 0) {
-        caps->target_stack_services[cur] = ',';
-        memcpy(caps->target_stack_services + cur + 1, svc, add + 1);
+        services[cur] = ',';
+        memcpy(services + cur + 1, svc, add + 1);
     } else {
-        memcpy(caps->target_stack_services, svc, add + 1);
+        memcpy(services, svc, add + 1);
     }
+}
+
+static const char* const k_legacy_svcs[] = {
+    "nvdrv", "vi:u", "audren:u", "audout:u", "audin:u",
+    "pcm", "mm:u", "bsdcfg", "ngct:u"
+};
+static const char* const k_sw2_svcs[] = {
+    "aud:u", "auddmg:u", "audsmx:u", "imf",
+    "chat:u", "stpl:u", "mnpp:app"
+};
+
+static bool scan_npdm_sac(const u8* npdm, size_t len, bool* out_legacy, bool* out_sw2,
+                          u32* out_count, char* out_services, size_t out_services_sz) {
+    if (out_legacy) *out_legacy = false;
+    if (out_sw2) *out_sw2 = false;
+    if (out_count) *out_count = 0;
+    if (out_services && out_services_sz) out_services[0] = '\0';
+    if (!npdm || len < 0x78)
+        return false;
+
+    u32 aci0_off = 0, aci0_sz = 0;
+    memcpy(&aci0_off, npdm + 0x70, 4);
+    memcpy(&aci0_sz, npdm + 0x74, 4);
+    const u64 aci0 = aci0_off;
+    if (aci0 + 0x38 > len || aci0_sz < 0x38 || memcmp(npdm + aci0, "ACI0", 4) != 0)
+        return false;
+
+    u32 sac_off = 0, sac_sz = 0;
+    memcpy(&sac_off, npdm + aci0 + 0x28, 4);
+    memcpy(&sac_sz, npdm + aci0 + 0x2c, 4);
+    const u64 sac_start = aci0 + sac_off;
+    const u64 sac_end = sac_start + sac_sz;
+    if (!sac_sz || sac_end > len)
+        return false;
+
+    u64 pos = sac_start;
+    while (pos < sac_end) {
+        const u8 ctrl = npdm[pos++];
+        const bool is_server = (ctrl & 0x80u) != 0;
+        const u32 nlen = (u32)(ctrl & 0x07u) + 1u;
+        if (pos + nlen > sac_end)
+            break;
+        if (!is_server) {
+            char svc[9] = {};
+            memcpy(svc, npdm + pos, nlen);
+            if (out_count) (*out_count)++;
+            const bool legacy = str_in_list(svc, k_legacy_svcs,
+                sizeof(k_legacy_svcs) / sizeof(k_legacy_svcs[0]));
+            const bool sw2 = str_in_list(svc, k_sw2_svcs,
+                sizeof(k_sw2_svcs) / sizeof(k_sw2_svcs[0]));
+            if (legacy) {
+                if (out_legacy) *out_legacy = true;
+                if (out_services && out_services_sz) append_service(out_services, out_services_sz, svc);
+            } else if (sw2) {
+                if (out_sw2) *out_sw2 = true;
+                if (out_services && out_services_sz) append_service(out_services, out_services_sz, svc);
+            }
+        }
+        pos += nlen;
+    }
+    return true;
+}
+
+NupTargetStack nupNpdmDetectStack(const u8* npdm, size_t len) {
+    bool legacy = false, sw2 = false;
+    scan_npdm_sac(npdm, len, &legacy, &sw2, NULL, NULL, 0);
+    if (legacy != sw2)
+        return legacy ? NUP_STACK_SWITCH1 : NUP_STACK_SWITCH2;
+    return NUP_STACK_UNKNOWN;
+}
+
+NupTargetStack nupTargetStackFromTitleId(u64 title_id) {
+    const u8 prefix = (u8)(title_id >> 56);
+    if (prefix == 0x01u) return NUP_STACK_SWITCH1;
+    if (prefix == 0x04u) return NUP_STACK_SWITCH2;
+    return NUP_STACK_UNKNOWN;
 }
 
 void nupCollectRuntimeCaps(NupRuntimeCapabilities* caps, NupArchive* nup,
@@ -32,7 +108,7 @@ void nupCollectRuntimeCaps(NupRuntimeCapabilities* caps, NupArchive* nup,
                            const ModuleSet* mods, u64 target_tid) {
     memset(caps, 0, sizeof(*caps));
     caps->target_tid = target_tid;
-    caps->target_is_switch1 = ((target_tid >> 56) == 0x01);
+    caps->target_is_switch1 = (nupTargetStackFromTitleId(target_tid) == NUP_STACK_SWITCH1);
 
     svcGetInfo(&caps->donor_pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&caps->donor_mem_used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -76,49 +152,20 @@ void nupCollectRuntimeCaps(NupRuntimeCapabilities* caps, NupArchive* nup,
                 caps->target_declares_vam = (caps->target_sysres_required > 0);
                 caps->sysres_covers_declared = (caps->donor_sysres_total >= (u64)caps->target_sysres_required);
 
-                // Parse ACI0 -> SAC (Service Access Control)
-                u32 aci0_off = 0, aci0_sz = 0;
-                memcpy(&aci0_off, npdm + 0x70, 4);
-                memcpy(&aci0_sz, npdm + 0x74, 4);
-                if ((u64)aci0_off + 0x38 <= rlen && aci0_sz >= 0x38 &&
-                    memcmp(npdm + aci0_off, "ACI0", 4) == 0) {
-                    u32 sac_off = 0, sac_sz = 0;
-                    memcpy(&sac_off, npdm + aci0_off + 0x28, 4);
-                    memcpy(&sac_sz, npdm + aci0_off + 0x2c, 4);
-                    const u64 sac_start = (u64)aci0_off + sac_off;
-                    const u64 sac_end = sac_start + sac_sz;
-                    if (sac_sz > 0 && sac_end <= rlen) {
-                        static const char* const k_legacy_svcs[] = {
-                            "nvdrv", "vi:u", "audren:u", "audout:u", "audin:u",
-                            "pcm", "mm:u", "bsdcfg", "ngct:u"
-                        };
-                        static const char* const k_sw2_svcs[] = {
-                            "aud:u", "auddmg:u", "audsmx:u", "imf",
-                            "chat:u", "stpl:u", "mnpp:app"
-                        };
-                        caps->target_sac_valid = true;
-                        u64 pos = sac_start;
-                        while (pos < sac_end) {
-                            const u8 ctrl = npdm[pos++];
-                            const bool is_server = (ctrl & 0x80u) != 0;
-                            const u32 nlen = (u32)(ctrl & 0x07u) + 1u;
-                            if (pos + nlen > sac_end)
-                                break;
-                            if (!is_server) {
-                                char svc[9] = {};
-                                memcpy(svc, npdm + pos, nlen);
-                                caps->target_sac_count++;
-                                if (str_in_list(svc, k_legacy_svcs, sizeof(k_legacy_svcs) / sizeof(k_legacy_svcs[0]))) {
-                                    caps->target_declares_legacy_stack = true;
-                                    append_stack_svc(caps, svc);
-                                } else if (str_in_list(svc, k_sw2_svcs, sizeof(k_sw2_svcs) / sizeof(k_sw2_svcs[0]))) {
-                                    caps->target_declares_sw2_stack = true;
-                                    append_stack_svc(caps, svc);
-                                }
-                            }
-                            pos += nlen;
-                        }
-                    }
+                // Parse ACI0 -> SAC (Service Access Control). The service stack is
+                // authoritative for patched/homebrew title IDs (for example 05...),
+                // which do not encode the original Switch 1 vs Switch 2 ABI.
+                caps->target_sac_valid = scan_npdm_sac(
+                    npdm, rlen,
+                    &caps->target_declares_legacy_stack,
+                    &caps->target_declares_sw2_stack,
+                    &caps->target_sac_count,
+                    caps->target_stack_services,
+                    sizeof(caps->target_stack_services));
+                if (caps->target_sac_valid &&
+                    nupTargetStackFromTitleId(target_tid) == NUP_STACK_UNKNOWN &&
+                    caps->target_declares_legacy_stack != caps->target_declares_sw2_stack) {
+                    caps->target_is_switch1 = caps->target_declares_legacy_stack;
                 }
             }
             free(npdm);
@@ -146,7 +193,7 @@ void nupLogRuntimeCaps(const NupRuntimeCapabilities* c) {
     const u64 donor_free = (c->donor_mem_total > c->donor_mem_used)
                                ? (c->donor_mem_total - c->donor_mem_used) : 0;
     const char* donor_stack = c->donor_is_switch1 ? "LEGACY (0100...)" : "NATIVE_SW2 (0400...)";
-    const char* target_stack = c->target_is_switch1 ? "LEGACY (0100...)" : "NATIVE_SW2 (0400...)";
+    const char* target_stack = c->target_is_switch1 ? "LEGACY (Switch 1 ABI)" : "NATIVE_SW2 (Switch 2 ABI)";
     const char* cpack = (c->has_compat1 && c->has_compat2) ? "ATTACHED (compat1+compat2)"
                       : (!c->target_is_switch1 ? "NOT NEEDED"
                       : "MISSING (Switch 1 ABI target requires legacy 0100 donor)");

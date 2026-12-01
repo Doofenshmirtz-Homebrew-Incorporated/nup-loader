@@ -245,6 +245,10 @@ static Result cmd_mount_romfs(const NupVfsMountReq* req, const u8* layers_buf, s
 
     // Respect live LayeredFS Mods toggle: strip overlays beyond base if mods disabled
     const u32 active_layers = g_settings[1].value ? parsed : 1u;
+    nupLogf("[nupvfs] MountRomfs request parsed_layers=%u active_layers=%u mods=%u\n",
+            parsed, active_layers, g_settings[1].value ? 1u : 0u);
+    if (!g_settings[1].value && parsed > active_layers)
+        nupLogf("[nupvfs] LayeredFS disabled; dropping %u overlay(s)\n", parsed - active_layers);
     int ov_cnt = 0;
     for (u32 i = 1; i < active_layers; i++)
         ov_ptrs[ov_cnt++] = paths[i];

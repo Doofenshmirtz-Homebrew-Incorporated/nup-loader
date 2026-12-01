@@ -13,6 +13,10 @@
 typedef struct {
     char name[NUP_MAX_NAME + 1];
     u64 size;
+    // Set for modules discovered in a LayeredFS pack rather than in the title's
+    // own ExeFS. Pack modules are linked against a fixed placement, so their
+    // cross-module references need rebasing (see elf_loader.c).
+    bool extra;
 } NupFileInfo;
 
 typedef struct {

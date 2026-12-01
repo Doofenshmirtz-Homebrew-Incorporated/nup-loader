@@ -14,6 +14,7 @@
 typedef struct {
     char name[32];
     bool is_compat;
+    bool extra;
     u64 nro_base;
     u64 nso_base;
     void* src_buf;
@@ -79,7 +80,7 @@ void elfSetModContext(FsFileSystem* sd, u64 title_id, bool mods_enabled);
 Result elfLoadNupModulesForAudit(ModuleSet* set, NupArchive* nup,
                                  const NupFileInfo* exefs, u32 exefs_count);
 void elfUnloadAuditModules(ModuleSet* set);
-bool elfAttachSwitch1Compat(ModuleSet* set, u64 target_tid);
+bool elfAttachSwitch1Compat(ModuleSet* set, u64 target_tid, bool target_is_switch1);
 void elfInitSwitch1CompatParams(const ModuleSet* set);
 void elfRunCompatInitArrays(ModuleSet* set);
 Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved);

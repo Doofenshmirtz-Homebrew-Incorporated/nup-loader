@@ -5,10 +5,17 @@
 #include "trace.h"
 #include "zbic.h"
 
+#include <kaihen.h>
 #include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// KaiHEN RO command that rewrites the calling process's own text (the
+// installed libkaihen may predate it).
+#ifndef KaihenRoCommand_PatchCode
+#define KaihenRoCommand_PatchCode 65021
+#endif
 
 typedef struct {
     s64 d_tag;
@@ -570,11 +577,13 @@ u32 elfPatchNroSvcs(u8* nro_buf, u64 nro_size, const char* tag) {
 static FsFileSystem* g_mod_sd = NULL;
 static u64 g_mod_tid = 0;
 static bool g_mod_enabled = false;
+static bool g_mod_scan_logged = false;
 
 void elfSetModContext(FsFileSystem* sd, u64 title_id, bool mods_enabled) {
     g_mod_sd = sd;
     g_mod_tid = title_id;
     g_mod_enabled = mods_enabled;
+    g_mod_scan_logged = false;
 }
 
 static bool mod_file_exists(FsFileSystem* sd, const char* path) {
@@ -601,8 +610,13 @@ static u32 collect_enabled_pack_roots(FsFileSystem* sd, u64 tid,
     char packs_dir[0x100];
     snprintf(packs_dir, sizeof(packs_dir), "/kaihen/mods/%016llx/packs", (unsigned long long)tid);
     FsDir dir = {};
-    if (R_FAILED(nupRawFsOpenDir(sd, packs_dir, FsDirOpenMode_ReadDirs, &dir)))
+    if (R_FAILED(nupRawFsOpenDir(sd, packs_dir, FsDirOpenMode_ReadDirs, &dir))) {
+        if (!g_mod_scan_logged) {
+            nupLogf("[mods] pack root missing or unreadable: '%s'\n", packs_dir);
+            g_mod_scan_logged = true;
+        }
         return 0;
+    }
     char names[16][64];
     u32 ncnt = 0;
     FsDirectoryEntry ents[16];
@@ -614,8 +628,11 @@ static u32 collect_enabled_pack_roots(FsFileSystem* sd, u64 tid,
                 continue;
             char dis[0x240];
             snprintf(dis, sizeof(dis), "%s/%s/.disabled", packs_dir, nm);
-            if (mod_file_exists(sd, dis))
+            if (mod_file_exists(sd, dis)) {
+                if (!g_mod_scan_logged)
+                    nupLogf("[mods] pack disabled by .disabled: '%s/%s'\n", packs_dir, nm);
                 continue;
+            }
             snprintf(names[ncnt++], sizeof(names[0]), "%.63s", nm);
         }
     }
@@ -625,6 +642,12 @@ static u32 collect_enabled_pack_roots(FsFileSystem* sd, u64 tid,
     u32 out = 0;
     for (u32 i = 0; i < ncnt && out < max_roots; i++) {
         snprintf(out_roots[out++], 0x200, "%s/%s", packs_dir, names[i]);
+    }
+    if (!g_mod_scan_logged) {
+        nupLogf("[mods] enabled pack count=%u root='%s'\n", out, packs_dir);
+        for (u32 i = 0; i < out; i++)
+            nupLogf("[mods] pack active: '%s'\n", out_roots[i]);
+        g_mod_scan_logged = true;
     }
     return out;
 }
@@ -644,11 +667,59 @@ static bool find_exefs_override(const char* mod_name, char* out_path, size_t out
         if (mod_file_exists(g_mod_sd, out_path))
             return true;
     }
+    nupLogf("[exefs-mod] no override for '%s'\n", mod_name);
     return false;
 }
 
+// --- Cross-module references of pack-supplied ExeFS modules ----------------
+// A LayeredFS pack may ship extra modules (for example a total conversion's
+// subsdk1) that the title's own ExeFS does not have. Those modules are linked
+// as if the pack module sat at one fixed delta from the title's main module:
+// their branch displacements and pointer slots address main's image at that
+// assumed delta. This loader maps every module wherever ldr:ro places it, so
+// such references land off target - usually past the end of main - and fault
+// inside the module's constructors. Each reference is recorded here (branch
+// targets from IPS patches, plus the pack module's own out-of-module branches)
+// and rebased once all modules are loaded.
+#define NUP_XREF_MAX 1600
+
+typedef struct {
+    u32 mod;      // module index the reference lives in
+    u32 off;      // module-relative offset of the branch instruction
+    u64 target;   // encoded target as a signed module-relative offset
+} NupXref;
+
+static NupXref g_xrefs[NUP_XREF_MAX];
+static u32 g_xref_count;
+
+// Record every patched word that is a BL/B whose target leaves the module.
+// Base titles have no such branch (verified: unpatched BDSP main has none);
+// only a mod's cross-module patch reaches outside.
+static void record_xref_words(u32 module_index, const u8* img, u64 img_sz,
+                              u64 off, u32 len) {
+    for (u32 k = 0; k + 4 <= len; k += 4) {
+        const u64 at = off + k;
+        u32 w;
+        memcpy(&w, img + at, 4);
+        const u32 op = w >> 26;
+        if (op != 0x25u && op != 0x05u) // BL, B
+            continue;
+        const s64 disp = ((s64)(s32)(w << 6)) >> 6;
+        const s64 target = (s64)at + disp * 4;
+        if (target >= 0 && (u64)target < img_sz)
+            continue;
+        if (g_xref_count >= NUP_XREF_MAX)
+            return;
+        g_xrefs[g_xref_count].mod = module_index;
+        g_xrefs[g_xref_count].off = (u32)at;
+        g_xrefs[g_xref_count].target = (u64)target;
+        g_xref_count++;
+    }
+}
+
 static bool apply_ips_file(FsFileSystem* sd, const char* ips_path,
-                           u8* nso_mem, u64 nso_mem_sz, const char* mod_name) {
+                           u8* nso_mem, u64 nso_mem_sz, const char* mod_name,
+                           u32 module_index) {
     FsFile f = {};
     if (R_FAILED(nupRawFsOpenFile(sd, ips_path, FsOpenMode_Read, &f)))
         return false;
@@ -710,6 +781,8 @@ static bool apply_ips_file(FsFileSystem* sd, const char* ips_path,
             pos += 3;
             if (off >= 0x100u && (u64)(off - 0x100u) + rle_len <= nso_mem_sz) {
                 memset(nso_mem + (off - 0x100u), rle_val, rle_len);
+                record_xref_words(module_index, nso_mem, nso_mem_sz,
+                                  off - 0x100u, rle_len);
                 hunks++;
                 patched_bytes += rle_len;
             }
@@ -717,6 +790,8 @@ static bool apply_ips_file(FsFileSystem* sd, const char* ips_path,
             if (pos + sz > (size_t)fsz) break;
             if (off >= 0x100u && (u64)(off - 0x100u) + sz <= nso_mem_sz) {
                 memcpy(nso_mem + (off - 0x100u), data + pos, sz);
+                record_xref_words(module_index, nso_mem, nso_mem_sz,
+                                  off - 0x100u, sz);
                 hunks++;
                 patched_bytes += sz;
             }
@@ -732,26 +807,27 @@ static bool apply_ips_file(FsFileSystem* sd, const char* ips_path,
     return false;
 }
 
-static void scan_ips_dir_for_build_id(FsFileSystem* sd, const char* dir_path,
+static bool scan_ips_dir_for_build_id(FsFileSystem* sd, const char* dir_path,
                                       const char* bid_trim_up, const char* bid_trim_lo,
                                       const char* bid_full_up, const char* bid_full_lo,
-                                      u8* nso_mem, u64 nso_mem_sz, const char* mod_name) {
+                                      u8* nso_mem, u64 nso_mem_sz, const char* mod_name,
+                                      u32 module_index) {
     if (!mod_dir_exists(sd, dir_path))
-        return;
+        return false;
     const char* const cands[4] = { bid_trim_up, bid_trim_lo, bid_full_up, bid_full_lo };
     char p[0x300];
     for (int i = 0; i < 4; i++) {
         if (!cands[i] || !cands[i][0]) continue;
         if (i > 0 && strcmp(cands[i], cands[i - 1]) == 0) continue;
         snprintf(p, sizeof(p), "%s/%s.ips", dir_path, cands[i]);
-        if (mod_file_exists(sd, p)) {
-            apply_ips_file(sd, p, nso_mem, nso_mem_sz, mod_name);
-            return;
-        }
+        if (mod_file_exists(sd, p))
+            return apply_ips_file(sd, p, nso_mem, nso_mem_sz, mod_name, module_index);
     }
+    return false;
 }
 
-static void apply_ips_patches_for_nso(const u8 build_id[32], u8* nso_mem, u64 nso_mem_sz, const char* mod_name) {
+static void apply_ips_patches_for_nso(const u8 build_id[32], u8* nso_mem, u64 nso_mem_sz,
+                                      const char* mod_name, u32 module_index) {
     if (!g_mod_enabled || !g_mod_sd || !g_mod_tid)
         return;
     // Format full 64-hex and trimmed (Atmosphere standard) Build ID
@@ -770,12 +846,14 @@ static void apply_ips_patches_for_nso(const u8 build_id[32], u8* nso_mem, u64 ns
     full_up[64] = full_lo[64] = '\0';
     memcpy(trim_up, full_up, (size_t)trim_len * 2); trim_up[trim_len * 2] = '\0';
     memcpy(trim_lo, full_lo, (size_t)trim_len * 2); trim_lo[trim_len * 2] = '\0';
+    nupLogf("[ips] module '%s' buildid=%s\n", mod_name, trim_up);
 
     // 1. Global patch roots: /kaihen/exefs_patches/<mod>/ and /atmosphere/exefs_patches/<mod>/
     static const char* const global_roots[] = {
         "/kaihen/exefs_patches",
         "/atmosphere/exefs_patches",
     };
+    bool any_patched = false;
     for (size_t r = 0; r < 2; r++) {
         FsDir d = {};
         if (R_FAILED(nupRawFsOpenDir(g_mod_sd, global_roots[r], FsDirOpenMode_ReadDirs, &d)))
@@ -788,28 +866,48 @@ static void apply_ips_patches_for_nso(const u8 build_id[32], u8* nso_mem, u64 ns
                 if (!nm[0] || nm[0] == '.' || nm[0] == '_') continue;
                 char sub[0x240];
                 snprintf(sub, sizeof(sub), "%s/%s", global_roots[r], nm);
-                scan_ips_dir_for_build_id(g_mod_sd, sub, trim_up, trim_lo, full_up, full_lo,
-                                          nso_mem, nso_mem_sz, mod_name);
+                if (scan_ips_dir_for_build_id(g_mod_sd, sub, trim_up, trim_lo, full_up, full_lo,
+                                              nso_mem, nso_mem_sz, mod_name, module_index))
+                    any_patched = true;
             }
         }
         serviceClose(&d.s);
     }
 
-    // 2. Named packs: /kaihen/mods/<tid>/packs/<pack>/exefs_patches/
+    // 2. Named packs: support both the explicit exefs_patches layout and the
+    // official Luminescent layout where the Build-ID IPS ships inside exefs/.
     char packs[12][0x200];
     const u32 pcnt = collect_enabled_pack_roots(g_mod_sd, g_mod_tid, packs, 12);
     for (u32 i = 0; i < pcnt; i++) {
         char sub[0x240];
         snprintf(sub, sizeof(sub), "%s/exefs_patches", packs[i]);
-        scan_ips_dir_for_build_id(g_mod_sd, sub, trim_up, trim_lo, full_up, full_lo,
-                                  nso_mem, nso_mem_sz, mod_name);
+        const bool pack_patched = scan_ips_dir_for_build_id(
+            g_mod_sd, sub, trim_up, trim_lo, full_up, full_lo, nso_mem, nso_mem_sz,
+            mod_name, module_index);
+        if (pack_patched) {
+            any_patched = true;
+        } else {
+            snprintf(sub, sizeof(sub), "%s/exefs", packs[i]);
+            if (scan_ips_dir_for_build_id(g_mod_sd, sub, trim_up, trim_lo, full_up, full_lo,
+                                          nso_mem, nso_mem_sz, mod_name, module_index))
+                any_patched = true;
+        }
     }
 
-    // 3. Flat title patches: /kaihen/mods/<tid>/exefs_patches/
+    // 3. Flat title patches: /kaihen/mods/<tid>/exefs_patches/ or exefs/.
     char flat[0x180];
     snprintf(flat, sizeof(flat), "/kaihen/mods/%016llx/exefs_patches", (unsigned long long)g_mod_tid);
-    scan_ips_dir_for_build_id(g_mod_sd, flat, trim_up, trim_lo, full_up, full_lo,
-                              nso_mem, nso_mem_sz, mod_name);
+    if (scan_ips_dir_for_build_id(g_mod_sd, flat, trim_up, trim_lo, full_up, full_lo,
+                                  nso_mem, nso_mem_sz, mod_name, module_index)) {
+        any_patched = true;
+    } else {
+        snprintf(flat, sizeof(flat), "/kaihen/mods/%016llx/exefs", (unsigned long long)g_mod_tid);
+        if (scan_ips_dir_for_build_id(g_mod_sd, flat, trim_up, trim_lo, full_up, full_lo,
+                                      nso_mem, nso_mem_sz, mod_name, module_index))
+            any_patched = true;
+    }
+    if (!any_patched)
+        nupLogf("[ips] no matching patch for '%s' (buildid=%s)\n", mod_name, trim_up);
 }
 
 static Result read_nso_source(NupArchive* nup, const NupFileInfo* fi,
@@ -828,14 +926,18 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
                               LoadedModule* out, bool map_executable) {
     memset(out, 0, sizeof(*out));
     snprintf(out->name, sizeof(out->name), "%.31s", fi->name);
+    out->extra = fi->extra;
 
     FsFile ov_file = {};
     bool has_ov = false;
     char ov_path[0x260] = {};
     if (find_exefs_override(fi->name, ov_path, sizeof(ov_path))) {
-        if (R_SUCCEEDED(nupRawFsOpenFile(g_mod_sd, ov_path, FsOpenMode_Read, &ov_file))) {
+        nupLogf("[exefs-mod] selected '%s' -> '%s'\n", fi->name, ov_path);
+        const Result ov_rc = nupRawFsOpenFile(g_mod_sd, ov_path, FsOpenMode_Read, &ov_file);
+        if (R_SUCCEEDED(ov_rc)) {
             has_ov = true;
-            nupLogf("[exefs-mod] overriding '%s' with %s\n", fi->name, ov_path);
+        } else {
+            nupLogf("[exefs-mod] override open failed rc=0x%x; using base '%s'\n", ov_rc, fi->name);
         }
     }
 
@@ -958,7 +1060,7 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
         serviceClose(&ov_file.s);
 
     // Apply IPS / IPS32 patches matched by NSO Build ID (hdr + 0x40) BEFORE SVC patching
-    apply_ips_patches_for_nso(hdr + 0x40, buf + 0x1000, nro_img_sz - 0x1000, fi->name);
+    apply_ips_patches_for_nso(hdr + 0x40, buf + 0x1000, nro_img_sz - 0x1000, fi->name, index);
 
     // Forward the module's header pointers into page 0 of the NRO wrapper so
     // Switch 2 SDK code-segment scans (starting at nro_base) find MOD0 + header2.
@@ -1029,10 +1131,85 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
     return 0;
 }
 
+static bool mod_nso_exists(FsFileSystem* sd, const char* path) {
+    FsFile f = {};
+    if (R_FAILED(nupRawFsOpenFile(sd, path, FsOpenMode_Read, &f)))
+        return false;
+    u8 magic[4] = {};
+    u64 got = 0;
+    const bool ok = R_SUCCEEDED(nupRawFileRead(&f, 0, magic, sizeof(magic), &got)) &&
+                    got == sizeof(magic) && memcmp(magic, "NSO0", 4) == 0;
+    serviceClose(&f.s);
+    return ok;
+}
+
+static void collect_extra_mod_nsos(NupFileInfo* files, u32* count) {
+    if (!g_mod_enabled || !g_mod_sd || !g_mod_tid || !files || !count)
+        return;
+
+    const char* roots[13] = {};
+    u32 root_count = 0;
+    char flat[0x180];
+    snprintf(flat, sizeof(flat), "/kaihen/mods/%016llx/exefs", (unsigned long long)g_mod_tid);
+    roots[root_count++] = flat;
+
+    // A named pack keeps every module it ships under <pack>/exefs, the same
+    // layout find_exefs_override() reads single overrides from. Scanning the
+    // pack root instead only sees the exefs/romfs directories, so a pack that
+    // adds modules the base ExeFS does not have (subsdk1, subsdk9, ...) would
+    // silently load none of them.
+    char packs[12][0x200];
+    char pack_exefs[12][0x220];
+    const u32 pcnt = collect_enabled_pack_roots(g_mod_sd, g_mod_tid, packs, 12);
+    for (s32 i = (s32)pcnt - 1; i >= 0 && root_count < 13; i--) {
+        snprintf(pack_exefs[i], sizeof(pack_exefs[i]), "%s/exefs", packs[i]);
+        roots[root_count++] = pack_exefs[i];
+    }
+
+    for (u32 r = 0; r < root_count; r++) {
+        FsDir dir = {};
+        if (R_FAILED(nupRawFsOpenDir(g_mod_sd, roots[r], FsDirOpenMode_ReadFiles, &dir)))
+            continue;
+        FsDirectoryEntry ents[16];
+        s64 got = 0;
+        while (R_SUCCEEDED(nupRawDirRead(&dir, &got, ents, 16)) && got > 0) {
+            for (s64 i = 0; i < got; i++) {
+                const char* name = ents[i].name;
+                if (nso_rank(name) >= 99)
+                    continue;
+                bool present = false;
+                for (u32 j = 0; j < *count; j++) {
+                    if (strcmp(files[j].name, name) == 0) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (present)
+                    continue;
+                char path[0x300];
+                snprintf(path, sizeof(path), "%s/%s", roots[r], name);
+                if (!mod_nso_exists(g_mod_sd, path))
+                    continue;
+                if (*count >= MAX_LOADED_MODULES) {
+                    nupLogf("[exefs-mod] extra module '%s' ignored: module table full\n", name);
+                    continue;
+                }
+                snprintf(files[*count].name, sizeof(files[*count].name), "%s", name);
+                files[*count].size = (u64)ents[i].file_size;
+                files[*count].extra = true; // shipped by the pack, not by the title
+                nupLogf("[exefs-mod] discovered extra module '%s' from '%s'\n", name, path);
+                (*count)++;
+            }
+        }
+        serviceClose(&dir.s);
+    }
+}
+
 static Result load_nup_modules_ex(ModuleSet* set, NupArchive* nup,
                                   const NupFileInfo* exefs, u32 exefs_count,
                                   bool map_executable) {
     memset(set, 0, sizeof(*set));
+    g_xref_count = 0; // references recorded while loading this module set
 
     NupFileInfo sorted[MAX_LOADED_MODULES];
     u32 n = 0;
@@ -1041,8 +1218,11 @@ static Result load_nup_modules_ex(ModuleSet* set, NupArchive* nup,
             continue;
         if (n >= MAX_LOADED_MODULES)
             return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-        sorted[n++] = exefs[i];
+        sorted[n] = exefs[i];
+        sorted[n].extra = false; // a module the title itself provides
+        n++;
     }
+    collect_extra_mod_nsos(sorted, &n);
     if (n == 0)
         return MAKERESULT(Module_Libnx, LibnxError_NotFound);
 
@@ -1304,8 +1484,8 @@ static void unresolved_plt_stub(void) {
     svcBreak(BreakReason_Panic, caller, 0);
 }
 
-bool elfAttachSwitch1Compat(ModuleSet* set, u64 target_tid) {
-    if (!set || (target_tid >> 56) != 0x01)
+bool elfAttachSwitch1Compat(ModuleSet* set, u64 target_tid, bool target_is_switch1) {
+    if (!set || !target_is_switch1)
         return false;
     u64 host_pid = 0;
     svcGetInfo(&host_pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0);
@@ -1788,6 +1968,225 @@ static void init_module_object(const LoadedModule* mod) {
     }
 }
 
+// Collect the pack module's own out-of-module branches (calls back into main),
+// then rebase every recorded cross-module reference onto the delta this loader
+// actually produced. Without this a pack module's constructors call into
+// unmapped memory the moment they run.
+static void collect_extra_xrefs(ModuleSet* set) {
+    for (u32 m = 0; m < set->count && g_xref_count < NUP_XREF_MAX; m++) {
+        const LoadedModule* mod = &set->mods[m];
+        if (!mod->extra || !mod->nso_base)
+            continue;
+        const u8* base = (const u8*)(uintptr_t)mod->nso_base;
+        const u64 text = mod->rodata_off ? mod->rodata_off : mod->total_size;
+        for (u64 off = 0; off + 4 <= text && g_xref_count < NUP_XREF_MAX; off += 4) {
+            u32 w;
+            memcpy(&w, base + off, 4);
+            const u32 op = w >> 26;
+            if (op != 0x25u && op != 0x05u) // BL, B
+                continue;
+            const s64 disp = ((s64)(s32)(w << 6)) >> 6;
+            const s64 target = (s64)off + disp * 4;
+            if (target >= 0 && (u64)target < mod->total_size)
+                continue;
+            g_xrefs[g_xref_count].mod = m;
+            g_xrefs[g_xref_count].off = (u32)off;
+            g_xrefs[g_xref_count].target = (u64)target;
+            g_xref_count++;
+        }
+        if (g_xref_count >= NUP_XREF_MAX)
+            nupLogf("[xref] '%s' has more cross-module branches than %u; "
+                    "the rest stay unrebased\n", mod->name, NUP_XREF_MAX);
+    }
+}
+
+// The assumed delta is recoverable: every cross-module branch lands on one of
+// the pack module's exported functions, so (target - symbol value) repeats for
+// most references and the mode is the delta the module was linked against.
+static u64 vote_assumed_delta(const ModuleSet* set) {
+    u64 cand[64];
+    u32 votes[64];
+    u32 ncand = 0;
+    for (u32 r = 0; r < g_xref_count; r++) {
+        const s64 target = (s64)g_xrefs[r].target;
+        for (u32 d = 0; d < set->count; d++) {
+            const LoadedModule* dst = &set->mods[d];
+            if (d == g_xrefs[r].mod || !dst->extra)
+                continue;
+            const NupElf64_Sym* syms = (const NupElf64_Sym*)dst->symtab;
+            if (!syms || !dst->sym_count)
+                continue;
+            for (u32 i = 1; i < dst->sym_count; i++) {
+                if (syms[i].st_shndx == 0 || syms[i].st_value == 0 ||
+                    syms[i].st_value >= dst->total_size)
+                    continue;
+                if (ELF64_ST_BIND(syms[i].st_info) == 0 ||
+                    (syms[i].st_other & 3) == 1 || (syms[i].st_other & 3) == 2)
+                    continue;
+                const s64 delta = target - (s64)syms[i].st_value;
+                if (delta <= 0 || delta >= ((s64)1 << 40))
+                    continue;
+                u32 k = 0;
+                for (; k < ncand; k++) {
+                    if (cand[k] == (u64)delta) break;
+                }
+                if (k == ncand) {
+                    if (ncand >= 64) continue;
+                    cand[ncand] = (u64)delta;
+                    votes[ncand] = 0;
+                    ncand++;
+                }
+                votes[k]++;
+            }
+        }
+    }
+    u64 best = 0;
+    u32 best_votes = 0;
+    for (u32 k = 0; k < ncand; k++) {
+        if (votes[k] > best_votes) {
+            best_votes = votes[k];
+            best = cand[k];
+        }
+    }
+    return best_votes >= 4 ? best : 0;
+}
+
+// Rewrites one aligned word of this process's executable text through RO,
+// which makes the covering pages writable, verifies the expected bytes, writes
+// and maps them executable again. The instruction cache is ours to clean.
+static Result roPatchClientText(u64 address, const void* expected,
+                                const void* replacement, u32 size) {
+    Service ro;
+    Result rc = kaihenGetRoSession(&ro);
+    if (R_FAILED(rc))
+        return rc;
+    const struct {
+        u64 pid_placeholder;
+        u64 address;
+        u64 size;
+    } in = {0, address, (u64)size};
+    rc = serviceDispatchIn(&ro, KaihenRoCommand_PatchCode, in,
+                           .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In,
+                                            SfBufferAttr_HipcMapAlias | SfBufferAttr_In},
+                           .buffers = {{expected, size}, {replacement, size}},
+                           .in_send_pid = true);
+    if (R_SUCCEEDED(rc))
+        armICacheInvalidate((const void*)(uintptr_t)address, size);
+    return rc;
+}
+
+static void rebase_cross_module_refs(ModuleSet* set) {
+    if (!set || set->count == 0)
+        return;
+    collect_extra_xrefs(set); // appends to the IPS-recorded references
+    if (g_xref_count < 2)
+        return;
+    bool any_extra = false;
+    for (u32 m = 0; m < set->count; m++)
+        any_extra = any_extra || set->mods[m].extra;
+    if (!any_extra)
+        return;
+    const u64 assumed = vote_assumed_delta(set);
+    if (!assumed)
+        return;
+
+    const LoadedModule* main_mod = &set->mods[0]; // rank 0 is always main
+    u32 branches = 0, slots = 0, pending = 0;
+    bool can_patch_text = true;
+    for (u32 r = 0; r < g_xref_count; r++) {
+        const NupXref* x = &g_xrefs[r];
+        const LoadedModule* src = &set->mods[x->mod];
+        const s64 target = (s64)x->target;
+        // Offset inside the destination module, from the assumed placement.
+        const s64 dest_off = src->extra ? (s64)assumed + target : target - (s64)assumed;
+        if (dest_off < 0)
+            continue;
+        const LoadedModule* dst = NULL;
+        if (src->extra) {
+            // A pack module's call back into the title lands in main, whose
+            // image is much larger than any module that might sort before it.
+            if ((u64)dest_off < main_mod->total_size)
+                dst = main_mod;
+        } else {
+            for (u32 d = 0; d < set->count; d++) {
+                const LoadedModule* c = &set->mods[d];
+                if (c->extra && c->nso_base && (u64)dest_off < c->total_size) {
+                    dst = c;
+                    break;
+                }
+            }
+        }
+        if (!dst || dst == src)
+            continue;
+        const s64 new_target = dest_off + (s64)dst->nso_base - (s64)src->nso_base;
+        const s64 new_disp = new_target - (s64)x->off;
+        if (new_disp % 4 != 0)
+            continue;
+        const s64 imm = new_disp / 4;
+        if (imm < -(s64)(1 << 25) || imm >= (s64)(1 << 25))
+            continue;
+        u32 old_w;
+        memcpy(&old_w, (const void*)(uintptr_t)(src->nso_base + x->off), 4);
+        const u32 new_w = (old_w & 0xFC000000u) | ((u32)imm & 0x03FFFFFFu);
+        if (!can_patch_text) {
+            pending++;
+            continue;
+        }
+        const Result prc = roPatchClientText(src->nso_base + x->off, &old_w, &new_w, 4);
+        if (R_FAILED(prc)) {
+            if (can_patch_text) {
+                nupLogf("[xref] text patch rejected at %016llx (rc=0x%x); "
+                        "RO has no writable-text command\n",
+                        (unsigned long long)(src->nso_base + x->off), prc);
+                can_patch_text = false;
+            }
+            pending++;
+            continue;
+        }
+        branches++;
+    }
+
+    // Pointer slots of the pack module: a relative relocation that resolves
+    // outside the module is a pointer into main at the assumed placement.
+    for (u32 m = 0; m < set->count; m++) {
+        const LoadedModule* mod = &set->mods[m];
+        if (!mod->extra || !mod->rela || !mod->nso_base)
+            continue;
+        const NupElf64_Rela* rela = (const NupElf64_Rela*)mod->rela;
+        const u32 n = (u32)(mod->relasz / sizeof(NupElf64_Rela));
+        for (u32 i = 0; i < n; i++) {
+            if ((u32)(rela[i].r_info & 0xffffffffu) != 1027u) // R_AARCH64_RELATIVE
+                continue;
+            const u64 off = (u64)rela[i].r_offset;
+            if (off + 8 > mod->total_size)
+                continue;
+            u64* slot = (u64*)(uintptr_t)(mod->nso_base + off);
+            if (*slot >= mod->nso_base && *slot < mod->nso_base + mod->total_size)
+                continue; // stays inside the module
+            const s64 m_off = (s64)assumed + (s64)(*slot - mod->nso_base);
+            if (m_off < 0 || (u64)m_off >= main_mod->total_size)
+                continue;
+            *slot = main_mod->nso_base + (u64)m_off;
+            slots++;
+        }
+    }
+    u64 extra_base = 0;
+    for (u32 m = 0; m < set->count; m++) {
+        if (set->mods[m].extra && set->mods[m].nso_base) {
+            extra_base = set->mods[m].nso_base;
+            break;
+        }
+    }
+    if (pending)
+        nupLogf("[xref] %u cross-module branch(es) left unpatched "
+                "(RO refused or the text is not writable)\n", pending);
+    nupLogf("[xref] pack placement: assumed delta=0x%llx actual=0x%llx; "
+            "rebased %u branch(es), %u pointer(s)\n",
+            (unsigned long long)assumed,
+            (unsigned long long)(extra_base ? extra_base - set->mods[0].nso_base : 0),
+            branches, slots);
+}
+
 Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved) {
     u32 unresolved = 0;
     u32 logged_unres = 0;
@@ -1811,6 +2210,7 @@ Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved)
                          hook_fn, &unresolved, &logged_unres);
         init_module_object(mod);
     }
+    rebase_cross_module_refs(set);
     // Wire up rtld's nn::ro::detail globals so nn::ro / unwinder never dereference NULL
     void** p;
     if ((p = (void**)(uintptr_t)elfFindSymbol(set, "_ZN2nn2ro6detail15g_pAutoLoadListE"))) *p = &g_auto_load_list;
@@ -2337,6 +2737,10 @@ void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void)) {
                                 mod->name, (unsigned long long)i, (unsigned long long)fn_addr);
                         continue;
                     }
+                    // Name the constructor before running it: a fault here is
+                    // otherwise only attributable to the whole module.
+                    nupLogf("  %s ctor[%llu]=%016llx\n", mod->name,
+                            (unsigned long long)i, (unsigned long long)fn_addr);
                     ((void (*)(void))(uintptr_t)fn_addr)();
                 }
             }

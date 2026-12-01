@@ -404,6 +404,8 @@ Result nupArmNativeLoaderBoot(FsFileSystem* sd, const NupEntry* entry,
     if (!sd || !entry)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
+    nupLogf("[mods] Native Loader package uses base ExeFS; named-pack ExeFS overlays are not applied\n");
+
     // 1. Verify donor signed main.npdm and freestanding romfs-subsdk.nso
     u8* npdm_buf = NULL; u64 npdm_sz = 0;
     if (!read_sd_whole(sd, "/kaihen/bin/game/main.npdm", &npdm_buf, &npdm_sz)) {

@@ -5,6 +5,12 @@
 #include <stdint.h>
 #include <switch.h>
 
+typedef enum {
+    NUP_STACK_UNKNOWN = 0,
+    NUP_STACK_SWITCH1,
+    NUP_STACK_SWITCH2,
+} NupTargetStack;
+
 typedef struct {
     // Measured donor host process capabilities (from current host SVCs)
     u64 donor_pid;
