@@ -1674,8 +1674,13 @@ static bool handle_sm_ipc(u64* regs, Handle h, u8* m, const u8* req_buf, bool wi
             ipc_rc = 0;
             proxied = true;
         } else {
-            // 3. Last-resort non-critical stand-in if BOTH real SM and HEN SM denied 0x1015
-            if (!is_core_service(svc_name)) {
+            // 3. Last-resort non-critical stand-in if BOTH real SM and HEN SM denied 0x1015.
+            // Never fake bsd:s / bsd:a: nn::socket::Initialize probes bsd:s first and only
+            // falls back to bsd:u when bsd:s returns 0x1015.
+            const bool no_standin = is_core_service(svc_name) ||
+                                    strcmp(svc_name, "bsd:s") == 0 ||
+                                    strcmp(svc_name, "bsd:a") == 0;
+            if (!no_standin) {
                 VirtualObj st = { .kind = VOBJ_STANDIN };
                 snprintf(st.standin_name, sizeof(st.standin_name), "%s", svc_name);
                 const Handle sh = vhandle_alloc(&st);
