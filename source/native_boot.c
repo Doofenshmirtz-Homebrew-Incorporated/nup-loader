@@ -25,11 +25,13 @@ static u32 page_align32(u32 v) {
     return (v + 0xFFFu) & ~0xFFFu;
 }
 
+// Lengths and cursors are kept in u64: a long run of 0xFF length bytes must not wrap
+// them past the src_len / dst_len checks.
 static bool lz4_decompress_block(const u8* src, u32 src_len, u8* dst, u32 dst_len) {
-    u32 sp = 0, dp = 0;
+    u64 sp = 0, dp = 0;
     while (sp < src_len) {
         const u8 tok = src[sp++];
-        u32 lit = tok >> 4;
+        u64 lit = tok >> 4;
         if (lit == 15) {
             u8 b;
             do { if (sp >= src_len) return false; b = src[sp++]; lit += b; } while (b == 255);
@@ -39,16 +41,16 @@ static bool lz4_decompress_block(const u8* src, u32 src_len, u8* dst, u32 dst_le
         sp += lit; dp += lit;
         if (sp >= src_len) break;
         if (sp + 2 > src_len) return false;
-        const u32 off = (u32)src[sp] | ((u32)src[sp + 1] << 8);
+        const u64 off = (u64)src[sp] | ((u64)src[sp + 1] << 8);
         sp += 2;
         if (off == 0 || off > dp) return false;
-        u32 mlen = (tok & 0x0Fu) + 4u;
+        u64 mlen = (tok & 0x0Fu) + 4u;
         if (mlen == 19u) {
             u8 b;
             do { if (sp >= src_len) return false; b = src[sp++]; mlen += b; } while (b == 255);
         }
         if (dp + mlen > dst_len) return false;
-        for (u32 i = 0; i < mlen; i++) dst[dp + i] = dst[dp - off + i];
+        for (u64 i = 0; i < mlen; i++) dst[dp + i] = dst[dp - off + i];
         dp += mlen;
     }
     return dp == dst_len;
@@ -71,7 +73,11 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
     memcpy(&bss, in_nso + 0x3c, 4);
     memcpy(&tc, in_nso + 0x60, 4); memcpy(&rc_sz, in_nso + 0x64, 4); memcpy(&dc, in_nso + 0x68, 4);
 
-    if (tm != 0 || rm == 0 || dm <= rm || (u64)ds + (u64)bss > 0x4000000ull)
+    // .text [0, ts) must end before .rodata at rm and .rodata [rm, rm + rs) before .data
+    // at dm, with page-aligned rm/dm: otherwise page_align32(ts) + 0x1000 (the text_raw
+    // size) or the u32 output layout (new_rf + rs) can wrap and undersize a buffer.
+    if (tm != 0 || rm == 0 || dm <= rm || (rm & 0xFFFu) || (dm & 0xFFFu) || ts > rm ||
+        rs > dm - rm || (u64)ds + (u64)bss > 0x4000000ull)
         return false;
 
     // Place NupSvcHookSlot AFTER .bss so sdk's zero-initialized globals are never stomped.
