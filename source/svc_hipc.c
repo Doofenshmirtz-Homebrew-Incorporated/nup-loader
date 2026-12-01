@@ -1115,7 +1115,13 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
                 write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
                 return true;
             }
-            const u64 want = sz < req->b_bufs[0].size ? sz : req->b_bufs[0].size;
+            if (off < 0) {
+                write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                return true;
+            }
+            u64 want = sz < req->b_bufs[0].size ? sz : req->b_bufs[0].size;
+            if (want > (u64)(INT64_MAX - off))
+                want = (u64)(INT64_MAX - off);
             u64 total = 0;
             Result rc = 0;
             while (total < want) {
@@ -1123,6 +1129,7 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
                 u64 got = 0;
                 rc = nupRawFileRead(&obj->file, off + (s64)total, (u8*)(uintptr_t)req->b_bufs[0].addr + total, chunk, &got);
                 if (R_FAILED(rc)) break;
+                if (got > chunk) got = chunk;
                 total += got;
                 if (got < chunk) break;
             }
@@ -1144,6 +1151,10 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, const ParsedIpc* req) {
                 return true;
             }
             const u64 want = sz < req->a_bufs[0].size ? sz : req->a_bufs[0].size;
+            if (off < 0 || want > (u64)(INT64_MAX - off)) {
+                write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+                return true;
+            }
             u64 total = 0;
             Result rc = 0;
             while (total < want) {
