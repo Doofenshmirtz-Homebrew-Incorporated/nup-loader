@@ -147,17 +147,30 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
         if (imm == 0x36u)
             continue;
 
-        const u32 here = slack_start + idx++ * 44u;
+        const u64 here = (u64)slack_start + (u64)idx * 44ull;
         const s64 b_to_thunk = ((s64)here - (s64)off) / 4;
-        if (b_to_thunk >= 0x2000000ll || b_to_thunk < -0x2000000ll)
-            continue;
+        const s64 b_ret_fallback = (((s64)off + 4ll) - ((s64)here + 24ll)) / 4;
+        const s64 b_ret_hook = (((s64)off + 4ll) - ((s64)here + 40ll)) / 4;
+        if (b_to_thunk < -0x2000000ll || b_to_thunk >= 0x2000000ll ||
+            b_ret_fallback < -0x2000000ll || b_ret_fallback >= 0x2000000ll ||
+            b_ret_hook < -0x2000000ll || b_ret_hook >= 0x2000000ll) {
+            nupLogf("[native-boot] sdk SVC #0x%x at +0x%x out of branch range\n", imm, off);
+            free(text_raw); free(ro_raw); free(data_raw);
+            return false;
+        }
 
-        const u32 target_fn_va = slot_vaddr + 16u; // offsetof(NupSvcHookSlot, entry_fn)
-        const u32 adrp_pc = here + 4u;
+        const u64 target_fn_va = (u64)dm + (u64)slot_in_data + 16ull; // offsetof(NupSvcHookSlot, entry_fn)
+        const u64 adrp_pc = here + 4ull;
         const s64 page_delta = (s64)(target_fn_va >> 12) - (s64)(adrp_pc >> 12);
-        const u32 immlo = (u32)(page_delta & 3ll);
-        const u32 immhi = (u32)((page_delta >> 2) & 0x7FFFFll);
-        const u32 page_off = target_fn_va & 0xFFFu;
+        const u32 page_off = (u32)(target_fn_va & 0xFFFull);
+        if (page_delta < -0x100000ll || page_delta >= 0x100000ll || (page_off & 7u) != 0u) {
+            nupLogf("[native-boot] sdk SVC #0x%x at +0x%x hook slot out of ADRP/LDR range\n", imm, off);
+            free(text_raw); free(ro_raw); free(data_raw);
+            return false;
+        }
+        const u64 page_delta_u = (u64)page_delta;
+        const u32 immlo = (u32)(page_delta_u & 3ull);
+        const u32 immhi = (u32)((page_delta_u >> 2) & 0x7FFFFull);
 
         u32 t[11];
         t[0]  = 0xA9BF7BF0u;                                                // stp x16, x30, [sp, #-16]!
@@ -166,15 +179,16 @@ static bool build_patched_sdk_nso(const u8* in_nso, u64 in_sz, u8** out_buf, u64
         t[3]  = 0xB500009Eu;                                                // cbnz x30, +16 (to t[7])
         t[4]  = 0xA8C17BF0u;                                                // ldp x16, x30, [sp], #16
         t[5]  = 0xD4000001u | (imm << 5);                                   // svc #imm (pre-ctor fallback)
-        t[6]  = 0x14000000u | (u32)((((s64)(off + 4u) - (s64)(here + 24u)) / 4) & 0x3FFFFFFu); // b site+4
+        t[6]  = 0x14000000u | (u32)((u64)b_ret_fallback & 0x3FFFFFFull);    // b site+4
         t[7]  = 0x52800010u | (imm << 5);                                   // mov w16, #imm
         t[8]  = 0xD63F03C0u;                                                // blr x30
         t[9]  = 0xA8C17BF0u;                                                // ldp x16, x30, [sp], #16
-        t[10] = 0x14000000u | (u32)((((s64)(off + 4u) - (s64)(here + 40u)) / 4) & 0x3FFFFFFu); // b site+4
+        t[10] = 0x14000000u | (u32)((u64)b_ret_hook & 0x3FFFFFFull);        // b site+4
         memcpy(text_raw + here, t, sizeof(t));
 
-        const u32 b_insn = 0x14000000u | (u32)(b_to_thunk & 0x3FFFFFFu);
+        const u32 b_insn = 0x14000000u | (u32)((u64)b_to_thunk & 0x3FFFFFFull);
         memcpy(text_raw + off, &b_insn, 4);
+        idx++;
     }
 
     const u32 new_ts = slack_start + thunk_bytes;
