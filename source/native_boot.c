@@ -443,6 +443,8 @@ Result nupArmNativeLoaderBoot(FsFileSystem* sd, const NupEntry* entry,
     items[item_cnt].size = npdm_sz;
     item_cnt++;
 
+    Result sdk_rc = 0;
+    const char* sdk_err = NULL;
     for (u32 i = 0; i < exefs_cnt && item_cnt < NUP_MAX_EXEFS_FILES + 2; i++) {
         if (strcmp(exefs[i].name, "main.npdm") == 0)
             continue;
@@ -450,26 +452,62 @@ Result nupArmNativeLoaderBoot(FsFileSystem* sd, const NupEntry* entry,
             const int n = atoi(exefs[i].name + 6);
             if (n > max_subsdk) max_subsdk = n;
         }
-        char full[0x320];
-        snprintf(full, sizeof(full), "%s/exefs/%s", nup.raw_root, exefs[i].name);
+        char full[FS_MAX_PATH];
+        const int full_len = snprintf(full, sizeof(full), "%s/exefs/%s", nup.raw_root, exefs[i].name);
+        if (full_len < 0 || (size_t)full_len >= sizeof(full) ||
+            (size_t)full_len >= sizeof(items[0].sd_path)) {
+            nupLogf("[native-boot] refused: ExeFS path too long (%s)\n", exefs[i].name);
+            sdk_err = "ExeFS path too long";
+            sdk_rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+            break;
+        }
         if (strcmp(exefs[i].name, "sdk") == 0) {
-            u8* raw_sdk = NULL; u64 raw_sdk_sz = 0;
-            if (read_sd_whole(sd, full, &raw_sdk, &raw_sdk_sz)) {
-                const bool patched = build_patched_sdk_nso(raw_sdk, raw_sdk_sz, &patched_sdk, &patched_sdk_sz);
-                free(raw_sdk);
-                if (patched) {
-                    snprintf(items[item_cnt].name, sizeof(items[0].name), "sdk");
-                    items[item_cnt].mem_buf = patched_sdk;
-                    items[item_cnt].size = patched_sdk_sz;
-                    item_cnt++;
-                    continue;
-                }
+            if (patched_sdk) {
+                nupLogf("[native-boot] refused: duplicate sdk NSO in ExeFS\n");
+                sdk_err = "duplicate sdk NSO";
+                sdk_rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+                break;
             }
+            u8* raw_sdk = NULL; u64 raw_sdk_sz = 0;
+            if (!read_sd_whole(sd, full, &raw_sdk, &raw_sdk_sz)) {
+                nupLogf("[native-boot] refused: failed to read sdk NSO (%s)\n", full);
+                sdk_err = "failed to read sdk NSO";
+                sdk_rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+                break;
+            }
+            const bool patched = build_patched_sdk_nso(raw_sdk, raw_sdk_sz, &patched_sdk, &patched_sdk_sz);
+            free(raw_sdk);
+            if (!patched || !patched_sdk) {
+                nupLogf("[native-boot] refused: failed to patch sdk NSO (%s)\n", full);
+                sdk_err = "failed to patch sdk NSO";
+                sdk_rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+                break;
+            }
+            snprintf(items[item_cnt].name, sizeof(items[0].name), "sdk");
+            items[item_cnt].mem_buf = patched_sdk;
+            items[item_cnt].size = patched_sdk_sz;
+            item_cnt++;
+            continue;
         }
         snprintf(items[item_cnt].name, sizeof(items[0].name), "%.31s", exefs[i].name);
         snprintf(items[item_cnt].sd_path, sizeof(items[0].sd_path), "%s", full);
         items[item_cnt].size = exefs[i].size;
         item_cnt++;
+    }
+
+    if (R_SUCCEEDED(sdk_rc) && !patched_sdk) {
+        nupLogf("[native-boot] refused: missing sdk NSO in ExeFS\n");
+        sdk_err = "missing sdk NSO for native boot";
+        sdk_rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    }
+    if (R_FAILED(sdk_rc)) {
+        free(npdm_buf);
+        if (subsdk_owned) free(subsdk_buf);
+        free(patched_sdk);
+        nupClose(&nup);
+        if (out_msg && out_msg_sz)
+            snprintf(out_msg, out_msg_sz, "%s", sdk_err);
+        return sdk_rc;
     }
 
     // Inject our freestanding SVC-shim as subsdk<max_subsdk + 1>
