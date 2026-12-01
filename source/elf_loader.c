@@ -2207,6 +2207,32 @@ void elfInitSwitch1CompatParams(const ModuleSet* set) {
     }
 }
 
+// DT_INIT_ARRAY entries are absolute addresses of this module's constructors, written by
+// the relocations applied above. Validate the array against the image before reading it and
+// each entry against the module's executable text before branching: an entry outside .text
+// would jump into arbitrary memory of the loader process.
+static u64 init_array_count(const LoadedModule* mod) {
+    if (!mod->init_array || mod->init_arraysz < sizeof(u64) ||
+        (mod->init_arraysz & (sizeof(u64) - 1)) != 0)
+        return 0;
+    const u64 arr = (u64)(uintptr_t)mod->init_array;
+    // The array is read as u64 entries: it must be aligned and lie inside the image.
+    if ((arr & (sizeof(u64) - 1)) != 0 || arr < mod->nso_base ||
+        arr - mod->nso_base > mod->total_size ||
+        mod->init_arraysz > mod->total_size - (arr - mod->nso_base))
+        return 0;
+    return mod->init_arraysz / sizeof(u64);
+}
+
+static bool init_array_entry_ok(const LoadedModule* mod, u64 addr) {
+    // .text spans [nso_base, nso_base + rodata_off) and is mapped executable by ldr:ro.
+    // Reject an inconsistent geometry rather than fall back to the whole image.
+    if (!mod->rodata_off || mod->rodata_off > mod->total_size || addr < mod->nso_base)
+        return false;
+    addr -= mod->nso_base;
+    return (addr & 3u) == 0 && addr < mod->rodata_off;
+}
+
 void elfRunCompatInitArrays(ModuleSet* set) {
     if (!set || !set->has_compat || g_compat_ctors_ran)
         return;
@@ -2218,16 +2244,21 @@ void elfRunCompatInitArrays(ModuleSet* set) {
         const LoadedModule* mod = &set->mods[m];
         if (!mod->is_compat)
             continue;
-        if (mod->init_array && mod->init_arraysz > 0) {
-            const u64 count = mod->init_arraysz / sizeof(u64);
+        const u64 count = init_array_count(mod);
+        if (count) {
             nupLogf("[compat] init %s DT_INIT_ARRAY (%llu entries, first=%016llx)\n",
                     mod->name, (unsigned long long)count,
-                    (unsigned long long)(count ? mod->init_array[0] : 0));
+                    (unsigned long long)mod->init_array[0]);
             for (u64 i = 0; i < count; i++) {
                 const u64 fn_addr = mod->init_array[i];
-                if (fn_addr && fn_addr != ~(u64)0) {
-                    ((void (*)(void))(uintptr_t)fn_addr)();
+                if (!fn_addr || fn_addr == ~(u64)0)
+                    continue;
+                if (!init_array_entry_ok(mod, fn_addr)) {
+                    nupLogf("[compat] %s DT_INIT_ARRAY[%llu] = %016llx outside .text, skipped\n",
+                            mod->name, (unsigned long long)i, (unsigned long long)fn_addr);
+                    continue;
                 }
+                ((void (*)(void))(uintptr_t)fn_addr)();
             }
             u64 used_now = 0;
             svcGetInfo(&used_now, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -2250,14 +2281,21 @@ void elfRunInitArrays(const ModuleSet* set, void (*after_sdk_cb)(void)) {
                     mod->name, (unsigned long long)mod->init_fn,
                     (unsigned long long)(mod->init_arraysz / sizeof(u64)));
             ((void (*)(void))(uintptr_t)mod->init_fn)();
-        } else if (mod->init_array && mod->init_arraysz > 0) {
-            const u64 count = mod->init_arraysz / sizeof(u64);
-            nupLogf("init %s DT_INIT_ARRAY (%llu entries, first=%016llx)\n",
-                    mod->name, (unsigned long long)count,
-                    (unsigned long long)(count ? mod->init_array[0] : 0));
-            for (u64 i = 0; i < count; i++) {
-                const u64 fn_addr = mod->init_array[i];
-                if (fn_addr && fn_addr != ~(u64)0) {
+        } else {
+            const u64 count = init_array_count(mod);
+            if (count) {
+                nupLogf("init %s DT_INIT_ARRAY (%llu entries, first=%016llx)\n",
+                        mod->name, (unsigned long long)count,
+                        (unsigned long long)mod->init_array[0]);
+                for (u64 i = 0; i < count; i++) {
+                    const u64 fn_addr = mod->init_array[i];
+                    if (!fn_addr || fn_addr == ~(u64)0)
+                        continue;
+                    if (!init_array_entry_ok(mod, fn_addr)) {
+                        nupLogf("[warn] %s DT_INIT_ARRAY[%llu] = %016llx outside .text, skipped\n",
+                                mod->name, (unsigned long long)i, (unsigned long long)fn_addr);
+                        continue;
+                    }
                     ((void (*)(void))(uintptr_t)fn_addr)();
                 }
             }
