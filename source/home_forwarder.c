@@ -716,11 +716,24 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     NcmContentStorage cs = {};
     NcmContentMetaDatabase db = {};
     rc = ncmOpenContentStorage(&cs, NcmStorageId_SdCard);
-    if (R_SUCCEEDED(rc)) rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_SdCard);
+    if (R_FAILED(rc)) {
+        (void)ncmActivateContentStorage(NcmStorageId_SdCard);
+        rc = ncmOpenContentStorage(&cs, NcmStorageId_SdCard);
+    }
+    if (R_FAILED(rc)) {
+        ncmExit();
+        set_msg(out_msg, out_msg_sz, "HOME install: open SD ContentStorage failed 0x%x", rc);
+        goto cleanup;
+    }
+    rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_SdCard);
+    if (R_FAILED(rc)) {
+        (void)ncmActivateContentMetaDatabase(NcmStorageId_SdCard);
+        rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_SdCard);
+    }
     if (R_FAILED(rc)) {
         ncmContentStorageClose(&cs);
         ncmExit();
-        set_msg(out_msg, out_msg_sz, "HOME install: open SD NCM failed 0x%x", rc);
+        set_msg(out_msg, out_msg_sz, "HOME install: open SD MetaDB failed 0x%x", rc);
         goto cleanup;
     }
 
