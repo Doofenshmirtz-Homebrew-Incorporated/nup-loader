@@ -12,6 +12,7 @@
 #include <string.h>
 #include <jpeglib.h>
 #include <png.h>
+#include <kaihen.h>
 #include <switch/crypto/aes_xts.h>
 #include <switch/crypto/sha256.h>
 
@@ -468,6 +469,49 @@ static Result ns_delete_record(Service* am, u64 app_id) {
 
 static Result ns_invalidate_control(Service* am, u64 app_id) {
     return serviceDispatchIn(am, 404, app_id);
+}
+
+static Result probe_open_code_fs(u64 title_id, u8 storage_id, u8* out_has_data) {
+    if (out_has_data) *out_has_data = 0xFF;
+    Service ldr = {};
+    bool owned = false;
+    Handle h = smGetServiceOverride(smEncodeName("fsp-ldr"));
+    if (h != INVALID_HANDLE) {
+        serviceCreate(&ldr, h);
+        ldr.own_handle = 0;
+    } else {
+        Service ro = {}, hen = {};
+        Result rc = kaihenGetRoSession(&ro);
+        if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, &hen);
+        if (R_FAILED(rc)) return rc;
+        h = INVALID_HANDLE;
+        rc = serviceDispatch(&hen, 23, // GetLoaderRoot
+            .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+            .out_handles = &h);
+        serviceClose(&hen);
+        if (R_FAILED(rc)) return rc;
+        serviceCreate(&ldr, h);
+        owned = true;
+    }
+    const struct {
+        u8 attributes;
+        u8 storage_id;
+        u8 pad[6];
+        u64 program_id;
+    } in = { (u8)((title_id >> 56) == 0x04u ? 1 : 0), storage_id, {0}, title_id };
+    u8 code_info[0x1a4] = {};
+    FsFileSystem code = {};
+    Result rc = serviceDispatchIn(&ldr, 0, in,
+        .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+        .buffers = {{code_info, sizeof(code_info)}},
+        .out_num_objects = 1,
+        .out_objects = &code.s);
+    if (R_SUCCEEDED(rc)) {
+        if (out_has_data) *out_has_data = code_info[0x1a0];
+        fsFsClose(&code);
+    }
+    if (owned) serviceClose(&ldr);
+    return rc;
 }
 
 // --- Public API ---
@@ -1094,21 +1138,26 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
 
     if (R_SUCCEEDED(rc)) {
         // NCM database record: NcmContentMetaHeader (8) + AppExtHdr (16) + 3 * NcmContentInfo (24) = 96 bytes
+        const bool is_s2 = ((entry->title_id >> 56) == 0x04u);
         u8 dbrec[8 + 16 + 3 * 24] = {};
         wr16(dbrec + 0, 16); // extended_header_size
         wr16(dbrec + 2, 3);  // content_count (Meta + Program + Control)
+        if (is_s2) dbrec[7] = 1;
         wr64(dbrec + 8, entry->title_id | 0x800ull);
         // ContentInfo[0]: Meta
         memcpy(dbrec + 24, meta_sha, 16);
         for (int i = 0; i < 6; i++) dbrec[24 + 16 + i] = (u8)((meta_nca_sz >> (8 * i)) & 0xFFu);
+        if (is_s2) dbrec[24 + 21] = 1;
         dbrec[24 + 22] = NcmContentType_Meta;
         // ContentInfo[1]: Program
         memcpy(dbrec + 48, prog_sha, 16);
         for (int i = 0; i < 6; i++) dbrec[48 + 16 + i] = (u8)((prog_nca_sz >> (8 * i)) & 0xFFu);
+        if (is_s2) dbrec[48 + 21] = 1;
         dbrec[48 + 22] = NcmContentType_Program;
         // ContentInfo[2]: Control
         memcpy(dbrec + 72, ctrl_sha, 16);
         for (int i = 0; i < 6; i++) dbrec[72 + 16 + i] = (u8)((ctrl_nca_sz >> (8 * i)) & 0xFFu);
+        if (is_s2) dbrec[72 + 21] = 1;
         dbrec[72 + 22] = NcmContentType_Control;
 
         rc = ncmContentMetaDatabaseSet(&db, &mkey, dbrec, sizeof(dbrec));
@@ -1149,6 +1198,19 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         goto cleanup;
     }
 
+    Result avm_rc = avmInitialize();
+    if (R_SUCCEEDED(avm_rc)) {
+        avm_rc = avmPushLaunchVersion(entry->title_id, 0);
+        avmExit();
+    }
+
+    u8 code_hd = 0xFF;
+    const Result code_rc = probe_open_code_fs(entry->title_id, (u8)target_storage, &code_hd);
+    nupLogf("[home] install %016llx (%s): ctl=0x%x avm=0x%x code=0x%x hd=%u\n",
+            (unsigned long long)entry->title_id,
+            target_storage == NcmStorageId_SdCard ? "SD" : "Internal",
+            ctl_rc, avm_rc, code_rc, (unsigned)code_hd);
+
     // Record /kaihen/home/<tid>.txt (game path) and .ids (for clean uninstall)
     nupRawFsCreateDir(sd, "/kaihen");
     nupRawFsCreateDir(sd, "/kaihen/home");
@@ -1164,9 +1226,9 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     sd_write_file(sd, tpath, entry->path, strlen(entry->path));
     sd_write_file(sd, ipath, &ids, sizeof(ids));
 
-    set_msg(out_msg, out_msg_sz, "Added to HOME (%s, ctl=0x%x): %s",
-            target_storage == NcmStorageId_SdCard ? "SD" : "Internal",
-            ctl_rc, entry->label);
+    set_msg(out_msg, out_msg_sz, "HOME (%s ctl=%x code=%x hd=%u): %s",
+            target_storage == NcmStorageId_SdCard ? "SD" : "Int",
+            ctl_rc, code_rc, (unsigned)code_hd, entry->label);
     rc = 0;
 
 cleanup:
