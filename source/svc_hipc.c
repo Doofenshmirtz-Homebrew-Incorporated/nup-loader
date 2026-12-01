@@ -1299,12 +1299,19 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, ParsedIpc* req) {
             if (obj->read_only) { write_cmif_reply(m, dom, FS_RC_UNSUPPORTED, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE); return true; }
             const s64 sz = (s64)rd64(req->raw_in + 0);
             const Result rc = nupRawFileSetSize(&obj->file, sz);
-            if (R_SUCCEEDED(rc)) obj->cached_size = sz;
+            if (R_SUCCEEDED(rc)) {
+                nupSpinLock(&g_svc_lock);
+                obj->cached_size = sz;
+                nupSpinUnlock(&g_svc_lock);
+            }
             write_cmif_reply(m, dom, rc, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
         case 4: { // GetSize
-            s64 sz = obj->cached_size;
+            s64 sz = 0;
+            nupSpinLock(&g_svc_lock);
+            sz = obj->cached_size;
+            nupSpinUnlock(&g_svc_lock);
             const Result rc = nupRawFileGetSize(&obj->file, &sz);
             write_cmif_reply(m, dom, rc, &sz, sizeof(sz), 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
@@ -1351,10 +1358,17 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, ParsedIpc* req) {
             const u64 max_cnt = req->b_bufs[0].size / sizeof(FsSaveDataInfo);
             FsSaveDataInfo* out_info = (FsSaveDataInfo*)(uintptr_t)req->b_bufs[0].addr;
             s64 written = 0;
+            // First read wins: mark the reader consumed under the lock so two threads sharing
+            // the handle cannot both enumerate (the FS reads below must stay outside the lock).
+            bool first_read = false;
+            nupSpinLock(&g_svc_lock);
             if (obj->reader_pos == 0) {
-                written = fill_sd_save_info(out_info, max_cnt);
                 obj->reader_pos = 1;
+                first_read = true;
             }
+            nupSpinUnlock(&g_svc_lock);
+            if (first_read)
+                written = fill_sd_save_info(out_info, max_cnt);
             write_cmif_reply(m, dom, 0, &written, sizeof(written), 0, INVALID_HANDLE, INVALID_HANDLE);
             return true;
         }
@@ -1365,7 +1379,9 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, ParsedIpc* req) {
     if (obj->kind == VOBJ_STANDIN) {
         if (req->type == 5u || req->type == 7u) { // Control commands on virtual stand-in session
             if (req->cmd == 0u) { // ConvertCurrentObjectToDomain
+                nupSpinLock(&g_svc_lock);
                 obj->is_domain = true;
+                nupSpinUnlock(&g_svc_lock);
                 const u32 root_id = 0x100u;
                 write_cmif_reply(m, false, 0, &root_id, sizeof(root_id), 0, INVALID_HANDLE, INVALID_HANDLE);
                 return true;
@@ -1395,7 +1411,11 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, ParsedIpc* req) {
             if (req->b_bufs[i].addr && req->b_bufs[i].size && req->b_bufs[i].size <= 0x10000ull)
                 memset((void*)(uintptr_t)req->b_bufs[i].addr, 0, (size_t)req->b_bufs[i].size);
         }
-        const bool is_dom = obj->is_domain || req->is_domain;
+        bool obj_is_domain;
+        nupSpinLock(&g_svc_lock);
+        obj_is_domain = obj->is_domain;
+        nupSpinUnlock(&g_svc_lock);
+        const bool is_dom = obj_is_domain || req->is_domain;
         const u32 out_obj = (is_dom && req->num_b == 0 && req->num_c == 0) ? 0x200u : 0u;
         write_cmif_reply(m, is_dom, 0, NULL, 0, out_obj, INVALID_HANDLE, INVALID_HANDLE);
         return true;
@@ -2411,8 +2431,14 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         // 1. Standalone virtual handle (non-domain VOBJ_* or VOBJ_STANDIN)
         if (is_vhandle(h)) {
             VirtualObj* vo = vobj_acquire(&g_vhandles[h - VHANDLE_BASE]);
+            bool vo_dom = false;
+            if (vo) {
+                nupSpinLock(&g_svc_lock);
+                vo_dom = vo->is_domain;
+                nupSpinUnlock(&g_svc_lock);
+            }
             ParsedIpc req;
-            if (vo && parse_ipc_request(req_buf, vo->is_domain, &req)) {
+            if (vo && parse_ipc_request(req_buf, vo_dom, &req)) {
                 if (req.type == 2u || req.type == 15u) { // Close
                     vobj_release(vo);
                     regs[0] = 0xF601u;
