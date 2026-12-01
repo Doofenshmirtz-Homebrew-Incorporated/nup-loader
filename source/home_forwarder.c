@@ -5,10 +5,13 @@
 #include "nup.h"
 
 #include <ctype.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <jpeglib.h>
+#include <png.h>
 #include <switch/crypto/aes_xts.h>
 #include <switch/crypto/sha256.h>
 
@@ -524,6 +527,305 @@ static bool read_game_npdm(FsFileSystem* sd, const NupEntry* entry, u8** out_buf
     return false;
 }
 
+// --- Icon decode / resize / baseline JPEG encode (256x256 for Switch HOME) ---
+
+typedef struct {
+    struct jpeg_error_mgr pub;
+    jmp_buf env;
+} JpgErrMgr;
+
+static void jpg_error_exit(j_common_ptr cinfo) {
+    JpgErrMgr* err = (JpgErrMgr*)cinfo->err;
+    longjmp(err->env, 1);
+}
+
+typedef struct {
+    const u8* data;
+    size_t size;
+    size_t pos;
+} PngMemReader;
+
+static void png_mem_read(png_structp png, png_bytep out, png_size_t len) {
+    PngMemReader* r = (PngMemReader*)png_get_io_ptr(png);
+    if (!r || r->pos + len > r->size) {
+        png_error(png, "EOF");
+        return;
+    }
+    memcpy(out, r->data + r->pos, len);
+    r->pos += len;
+}
+
+static bool decode_png_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, u32* out_h) {
+    *out_rgb = NULL; *out_w = 0; *out_h = 0;
+    if (sz < 8 || png_sig_cmp(data, 0, 8) != 0)
+        return false;
+
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!png) return false;
+    png_infop info = png_create_info_struct(png);
+    if (!info) {
+        png_destroy_read_struct(&png, NULL, NULL);
+        return false;
+    }
+
+    u8* volatile rgb = NULL;
+    png_bytep* volatile rows = NULL;
+    if (setjmp(png_jmpbuf(png))) {
+        free(rows);
+        free(rgb);
+        png_destroy_read_struct(&png, &info, NULL);
+        return false;
+    }
+
+    PngMemReader reader = { data, sz, 0 };
+    png_set_read_fn(png, &reader, png_mem_read);
+    png_read_info(png, info);
+
+    const png_uint_32 w = png_get_image_width(png, info);
+    const png_uint_32 h = png_get_image_height(png, info);
+    const int color_type = png_get_color_type(png, info);
+    const int bit_depth = png_get_bit_depth(png, info);
+    if (w == 0 || h == 0 || w > 4096 || h > 4096) {
+        png_destroy_read_struct(&png, &info, NULL);
+        return false;
+    }
+
+    if (bit_depth == 16)
+        png_set_strip_16(png);
+    if (color_type == PNG_COLOR_TYPE_PALETTE)
+        png_set_palette_to_rgb(png);
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8)
+        png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS))
+        png_set_tRNS_to_alpha(png);
+    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+        png_set_gray_to_rgb(png);
+
+    png_color_16 bg = { 0, 0, 0, 0, 0 };
+    png_set_background(png, &bg, PNG_BACKGROUND_GAMMA_SCREEN, 0, 1.0);
+    png_set_strip_alpha(png);
+    png_read_update_info(png, info);
+
+    const size_t rowbytes = png_get_rowbytes(png, info);
+    if (rowbytes != (size_t)w * 3) {
+        png_destroy_read_struct(&png, &info, NULL);
+        return false;
+    }
+
+    rgb = (u8*)malloc((size_t)w * (size_t)h * 3);
+    rows = (png_bytep*)malloc((size_t)h * sizeof(png_bytep));
+    if (!rgb || !rows) {
+        free(rows);
+        free(rgb);
+        png_destroy_read_struct(&png, &info, NULL);
+        return false;
+    }
+    for (png_uint_32 y = 0; y < h; y++)
+        rows[y] = rgb + (size_t)y * rowbytes;
+
+    png_read_image(png, rows);
+    png_read_end(png, NULL);
+    free(rows);
+    png_destroy_read_struct(&png, &info, NULL);
+
+    *out_rgb = rgb;
+    *out_w = (u32)w;
+    *out_h = (u32)h;
+    return true;
+}
+
+static bool decode_jpeg_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, u32* out_h,
+                            bool* out_passthrough_ok) {
+    *out_rgb = NULL; *out_w = 0; *out_h = 0;
+    if (out_passthrough_ok) *out_passthrough_ok = false;
+    if (sz < 4 || data[0] != 0xFF || data[1] != 0xD8)
+        return false;
+
+    struct jpeg_decompress_struct cinfo;
+    JpgErrMgr jerr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpg_error_exit;
+
+    u8* volatile rgb = NULL;
+    if (setjmp(jerr.env)) {
+        free(rgb);
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, (const unsigned char*)data, (unsigned long)sz);
+    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+
+    if (out_passthrough_ok &&
+        cinfo.image_width == 256 && cinfo.image_height == 256 &&
+        !cinfo.progressive_mode && cinfo.jpeg_color_space == JCS_YCbCr &&
+        sz <= 0x20000) {
+        *out_passthrough_ok = true;
+        jpeg_destroy_decompress(&cinfo);
+        return true;
+    }
+
+    if (cinfo.image_width == 0 || cinfo.image_height == 0 ||
+        cinfo.image_width > 4096 || cinfo.image_height > 4096) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+
+    cinfo.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&cinfo);
+
+    const u32 w = cinfo.output_width;
+    const u32 h = cinfo.output_height;
+    const size_t stride = (size_t)w * 3;
+    rgb = (u8*)malloc(stride * (size_t)h);
+    if (!rgb) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+
+    while (cinfo.output_scanline < h) {
+        JSAMPROW row = rgb + (size_t)cinfo.output_scanline * stride;
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+
+    *out_rgb = rgb;
+    *out_w = w;
+    *out_h = h;
+    return true;
+}
+
+static u8* resize_rgb_bilinear(const u8* src, u32 sw, u32 sh, u32 dw, u32 dh) {
+    u8* dst = (u8*)malloc((size_t)dw * (size_t)dh * 3);
+    if (!dst) return NULL;
+
+    for (u32 y = 0; y < dh; y++) {
+        const float gy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
+        const int y0 = gy < 0.0f ? 0 : (int)gy;
+        const int y1 = (y0 + 1 < (int)sh) ? (y0 + 1) : ((int)sh - 1);
+        const float fy = gy < 0.0f ? 0.0f : (gy - (float)y0);
+
+        for (u32 x = 0; x < dw; x++) {
+            const float gx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
+            const int x0 = gx < 0.0f ? 0 : (int)gx;
+            const int x1 = (x0 + 1 < (int)sw) ? (x0 + 1) : ((int)sw - 1);
+            const float fx = gx < 0.0f ? 0.0f : (gx - (float)x0);
+
+            const u8* p00 = src + ((size_t)y0 * sw + (size_t)x0) * 3;
+            const u8* p10 = src + ((size_t)y0 * sw + (size_t)x1) * 3;
+            const u8* p01 = src + ((size_t)y1 * sw + (size_t)x0) * 3;
+            const u8* p11 = src + ((size_t)y1 * sw + (size_t)x1) * 3;
+            u8* out = dst + ((size_t)y * dw + (size_t)x) * 3;
+
+            for (int c = 0; c < 3; c++) {
+                const float top = p00[c] + (p10[c] - p00[c]) * fx;
+                const float bot = p01[c] + (p11[c] - p01[c]) * fx;
+                int v = (int)(top + (bot - top) * fy + 0.5f);
+                if (v < 0) v = 0;
+                if (v > 255) v = 255;
+                out[c] = (u8)v;
+            }
+        }
+    }
+    return dst;
+}
+
+static bool encode_baseline_jpeg_256(const u8* rgb256, int quality, u8** out_jpg, size_t* out_sz) {
+    *out_jpg = NULL; *out_sz = 0;
+    struct jpeg_compress_struct cinfo;
+    JpgErrMgr jerr;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpg_error_exit;
+
+    unsigned char* volatile mem = NULL;
+    unsigned long mem_sz = 0;
+    if (setjmp(jerr.env)) {
+        free(mem);
+        jpeg_destroy_compress(&cinfo);
+        return false;
+    }
+
+    jpeg_create_compress(&cinfo);
+    jpeg_mem_dest(&cinfo, (unsigned char**)&mem, &mem_sz);
+
+    cinfo.image_width = 256;
+    cinfo.image_height = 256;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, quality, TRUE);
+    jpeg_start_compress(&cinfo, TRUE);
+
+    const size_t stride = 256 * 3;
+    while (cinfo.next_scanline < 256) {
+        JSAMPROW row = (JSAMPROW)(rgb256 + (size_t)cinfo.next_scanline * stride);
+        jpeg_write_scanlines(&cinfo, &row, 1);
+    }
+
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+
+    if (!mem || mem_sz <= 16) {
+        free(mem);
+        return false;
+    }
+    *out_jpg = mem;
+    *out_sz = (size_t)mem_sz;
+    return true;
+}
+
+static bool convert_image_to_switch_icon(const u8* data, size_t sz, u8** out_jpg, size_t* out_sz) {
+    *out_jpg = NULL; *out_sz = 0;
+    if (!data || sz < 8) return false;
+
+    u8* rgb = NULL;
+    u32 w = 0, h = 0;
+    bool passthrough = false;
+
+    if (data[0] == 0xFF && data[1] == 0xD8) {
+        if (!decode_jpeg_rgb(data, sz, &rgb, &w, &h, &passthrough))
+            return false;
+        if (passthrough) {
+            u8* copy = (u8*)malloc(sz);
+            if (!copy) return false;
+            memcpy(copy, data, sz);
+            *out_jpg = copy;
+            *out_sz = sz;
+            return true;
+        }
+    } else if (png_sig_cmp(data, 0, 8) == 0) {
+        if (!decode_png_rgb(data, sz, &rgb, &w, &h))
+            return false;
+    } else {
+        return false;
+    }
+
+    u8* rgb256 = rgb;
+    if (w != 256 || h != 256) {
+        rgb256 = resize_rgb_bilinear(rgb, w, h, 256, 256);
+        free(rgb);
+        if (!rgb256) return false;
+    }
+
+    bool ok = encode_baseline_jpeg_256(rgb256, 85, out_jpg, out_sz);
+    if (ok && *out_sz > 0x20000) {
+        free(*out_jpg); *out_jpg = NULL; *out_sz = 0;
+        ok = encode_baseline_jpeg_256(rgb256, 70, out_jpg, out_sz);
+    }
+    free(rgb256);
+    if (!ok || *out_sz > 0x20000) {
+        free(*out_jpg); *out_jpg = NULL; *out_sz = 0;
+        return false;
+    }
+    return true;
+}
+
 static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry,
                                          u8** out_nacp, size_t* out_nacp_sz,
                                          u8** out_icon, size_t* out_icon_sz) {
@@ -543,15 +845,31 @@ static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry
         }
         static const char* const icon_sufs[] = {
             "/icon_AmericanEnglish.dat", "/control/icon_AmericanEnglish.dat",
-            "/icon.jpg", "/game/icon.jpg"
+            "/game/control/icon_AmericanEnglish.dat",
+            "/icon.jpg", "/icon.jpeg", "/icon.png",
+            "/game/icon.jpg", "/game/icon.jpeg", "/game/icon.png",
+            "/logo.jpeg", "/logo.jpg", "/logo.png",
+            "/game/logo.jpeg", "/game/logo.jpg", "/game/logo.png"
         };
         for (size_t i = 0; i < sizeof(icon_sufs) / sizeof(icon_sufs[0]); i++) {
             char p[FS_MAX_PATH];
             snprintf(p, sizeof(p), "%s%s", entry->path, icon_sufs[i]);
-            if (sd_read_file_alloc(sd, p, out_icon, out_icon_sz, 0x40000) &&
-                *out_icon_sz > 16 && (*out_icon)[0] == 0xFF && (*out_icon)[1] == 0xD8)
+            u8* raw = NULL;
+            size_t raw_sz = 0;
+            if (!sd_read_file_alloc(sd, p, &raw, &raw_sz, 4 * 1024 * 1024))
+                continue;
+            // Skip auto-generated fallback icon.jpg so user-added logo.png/logo.jpeg overrides it
+            if (raw_sz == sizeof(k_fallback_icon_jpg) &&
+                memcmp(raw, k_fallback_icon_jpg, raw_sz) == 0) {
+                free(raw);
+                continue;
+            }
+            const bool ok = convert_image_to_switch_icon(raw, raw_sz, out_icon, out_icon_sz);
+            free(raw);
+            if (ok) {
+                nupLogf("[home] icon loaded from %s (%zu bytes)\n", p, *out_icon_sz);
                 break;
-            free(*out_icon); *out_icon = NULL; *out_icon_sz = 0;
+            }
         }
     }
 
