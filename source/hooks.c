@@ -325,14 +325,41 @@ static void* hook_NvnBootstrapLoader(const char* name) {
 
 // --- Abort / crash diagnostics ---
 
-static const char* safe_cstr(const char* p) {
+typedef struct {
+    const char* ptr;
+    int len;
+} SafeStr;
+
+static size_t hooks_readable_span(u64 addr, size_t max) {
+    if (addr < 0x10000ull)
+        return 0;
+    size_t span = 0;
+    while (span < max) {
+        const u64 cur = addr + span;
+        if (cur < addr)
+            break;
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, cur)) || !(mi.perm & Perm_R) || cur < mi.addr)
+            break;
+        const u64 off = cur - mi.addr;
+        if (off >= mi.size)
+            break;
+        const u64 rem = mi.size - off;
+        span += rem < (u64)(max - span) ? (size_t)rem : max - span;
+    }
+    return span;
+}
+
+static SafeStr safe_cstr(const char* p) {
     if (!p || (u64)(uintptr_t)p < 0x10000ull)
-        return "<null>";
-    MemoryInfo mi = {};
-    u32 pi = 0;
-    if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)p)) || !(mi.perm & Perm_R))
-        return "<unreadable>";
-    return p[0] ? p : "\"\"";
+        return (SafeStr){ "<null>", (int)(sizeof("<null>") - 1) };
+    const size_t span = hooks_readable_span((u64)(uintptr_t)p, 80);
+    if (span == 0)
+        return (SafeStr){ "<unreadable>", (int)(sizeof("<unreadable>") - 1) };
+    if (!p[0])
+        return (SafeStr){ "\"\"", (int)(sizeof("\"\"") - 1) };
+    return (SafeStr){ p, (int)span };
 }
 
 static void hook_AbortImpl0(void) {
@@ -368,16 +395,32 @@ static void hook_VAbortImpl(const char* expr, const char* func, const char* file
         rval = *res;
         has_res = true;
     }
-    nupLogf("!!! VAbortImpl tid=%llu expr='%.80s' func='%.80s' file='%.80s':%d res=%s(0x%x mod=%u desc=%u) exc=%p fmt='%.80s'\n",
-            (unsigned long long)tid, safe_cstr(expr), safe_cstr(func), safe_cstr(file), line,
-            has_res ? "YES" : "NO", rval, R_MODULE(rval), R_DESCRIPTION(rval), exc, safe_cstr(fmt));
-    if (fmt && hooks_is_readable((u64)(uintptr_t)fmt, 1) && ap_ptr && hooks_is_readable((u64)(uintptr_t)ap_ptr, sizeof(va_list)) && fmt[0]) {
-        char msg[256];
-        va_list ap_copy;
-        va_copy(ap_copy, *(va_list*)ap_ptr);
-        _vsnprintf_r(_impure_ptr, msg, sizeof(msg), fmt, ap_copy);
-        va_end(ap_copy);
-        nupLogf("!!! VAbortImpl msg: '%.240s'\n", msg);
+    const SafeStr s_expr = safe_cstr(expr);
+    const SafeStr s_func = safe_cstr(func);
+    const SafeStr s_file = safe_cstr(file);
+    const SafeStr s_fmt  = safe_cstr(fmt);
+    nupLogf("!!! VAbortImpl tid=%llu expr='%.*s' func='%.*s' file='%.*s':%d res=%s(0x%x mod=%u desc=%u) exc=%p fmt='%.*s'\n",
+            (unsigned long long)tid,
+            s_expr.len, s_expr.ptr,
+            s_func.len, s_func.ptr,
+            s_file.len, s_file.ptr,
+            line,
+            has_res ? "YES" : "NO", rval, R_MODULE(rval), R_DESCRIPTION(rval), exc,
+            s_fmt.len, s_fmt.ptr);
+    if (fmt && ap_ptr && hooks_is_readable((u64)(uintptr_t)ap_ptr, sizeof(va_list))) {
+        const size_t fmt_span = hooks_readable_span((u64)(uintptr_t)fmt, 512);
+        if (fmt_span > 1 && fmt[0] && memchr(fmt, '\0', fmt_span) != NULL) {
+            char msg[256];
+            msg[0] = '\0';
+            va_list ap_copy;
+            va_copy(ap_copy, *(va_list*)ap_ptr);
+            const int n = _vsnprintf_r(_impure_ptr, msg, sizeof(msg), fmt, ap_copy);
+            va_end(ap_copy);
+            if (n >= 0) {
+                msg[sizeof(msg) - 1] = '\0';
+                nupLogf("!!! VAbortImpl msg: '%.240s'\n", msg);
+            }
+        }
     }
     nupLogBacktrace("nn::diag::detail::VAbortImpl", caller, rval, (u64)line);
     if (real_VAbortImpl) real_VAbortImpl(expr, func, file, line, res, exc, fmt, ap_ptr);
