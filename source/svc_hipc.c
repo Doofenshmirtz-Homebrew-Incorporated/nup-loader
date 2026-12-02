@@ -1940,8 +1940,19 @@ static void note_nup_data_fs_miss(u32 cmd) {
 
 static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m, const u8* req_buf,
                                bool with_user_buf, u64 ubuf_sz) {
+    // fsp-srv is CMIF only. Passing a TIPC message through would skip every
+    // guard below (NAND/BIS, cmd 18, the VFS), so refuse it from the header
+    // alone, before a parse failure could send it to the real FS.
+    const u32 msg_type = rd32(req_buf) & 0xFFFFu;
+    if (msg_type >= 16u) {
+        nupLogf("[svc-fs] BLOCKED TIPC message on fsp-srv (type %u)\n", msg_type);
+        write_tipc_reply(m, FS_RC_UNSUPPORTED, INVALID_HANDLE);
+        regs[0] = 0;
+        return true;
+    }
+
     ParsedIpc req;
-    if (!parse_ipc_request(req_buf, sess->is_domain, &req) || req.is_tipc)
+    if (!parse_ipc_request(req_buf, sess->is_domain, &req))
         return false;
 
     // Control cmd 0: ConvertCurrentObjectToDomain
