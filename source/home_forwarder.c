@@ -20,6 +20,8 @@ static u64 align_up(u64 v, u64 a) {
     return (v + (a - 1)) & ~(a - 1);
 }
 
+#define HOME_NCA_MAX_PAYLOAD (64u * 1024u * 1024u)
+
 static void wr16(u8* p, u16 v) { memcpy(p, &v, 2); }
 static void wr32(u8* p, u32 v) { memcpy(p, &v, 4); }
 static void wr64(u8* p, u64 v) { memcpy(p, &v, 8); }
@@ -190,6 +192,11 @@ static u32 romfs_hash(u32 parent_off, const char* name, u32 len) {
 static bool build_control_romfs(const u8* nacp, size_t nacp_sz,
                                 const u8* icon, size_t icon_sz,
                                 u8** out_buf, size_t* out_sz) {
+    if (!out_buf || !out_sz) return false;
+    *out_buf = NULL;
+    *out_sz = 0;
+    if (!nacp || !icon || nacp_sz > HOME_NCA_MAX_PAYLOAD || icon_sz > HOME_NCA_MAX_PAYLOAD)
+        return false;
     static const char* const names[2] = { "control.nacp", "icon_AmericanEnglish.dat" };
     const u8* datas[2] = { nacp, icon };
     const size_t sizes[2] = { nacp_sz, icon_sz };
@@ -285,6 +292,11 @@ static bool build_pfs0_nca(u64 title_id, u8 content_type,
                            const u8 header_key[32],
                            u8** out_nca, size_t* out_sz,
                            u8 out_sha256[32]) {
+    if (!out_nca || !out_sz) return false;
+    *out_nca = NULL;
+    *out_sz = 0;
+    if (!pfs0 || !header_key || !out_sha256 || pfs0_sz > HOME_NCA_MAX_PAYLOAD)
+        return false;
     const u32 block_sz = 0x10000u;
     const size_t num_blocks = (pfs0_sz + block_sz - 1) / block_sz;
     const size_t hash_tbl_sz = num_blocks * 32;
@@ -352,6 +364,11 @@ static bool build_romfs_nca(u64 title_id, u8 content_type,
                             const u8 header_key[32],
                             u8** out_nca, size_t* out_sz,
                             u8 out_sha256[32]) {
+    if (!out_nca || !out_sz) return false;
+    *out_nca = NULL;
+    *out_sz = 0;
+    if (!romfs || !header_key || !out_sha256 || romfs_sz > HOME_NCA_MAX_PAYLOAD)
+        return false;
     const size_t blk = 0x4000; // 16 KiB (log2 = 14)
     u64 lv_sz[6];
     lv_sz[5] = align_up(romfs_sz, blk);
