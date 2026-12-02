@@ -498,7 +498,7 @@ Result nupArmNativeLoaderBoot(FsFileSystem* sd, const NupEntry* entry,
         u32 target_sysres = 0x8000000u; // 128 MiB floor
         u32 target_stack  = 0x100000u;  // 1 MiB floor
         char tnpdm_path[0x320];
-        snprintf(tnpdm_path, sizeof(tnpdm_path), "%s/exefs/main.npdm", nup.raw_root);
+        snprintf(tnpdm_path, sizeof(tnpdm_path), "%s/main.npdm", nup.raw_exefs_root);
         u8* tnpdm = NULL; u64 tnpdm_sz = 0;
         if (read_sd_whole(sd, tnpdm_path, &tnpdm, &tnpdm_sz)) {
             if (tnpdm_sz >= 0x20 && memcmp(tnpdm, "META", 4) == 0) {
@@ -541,7 +541,7 @@ Result nupArmNativeLoaderBoot(FsFileSystem* sd, const NupEntry* entry,
             if (n > max_subsdk) max_subsdk = n;
         }
         char full[FS_MAX_PATH];
-        const int full_len = snprintf(full, sizeof(full), "%s/exefs/%s", nup.raw_root, exefs[i].name);
+        const int full_len = snprintf(full, sizeof(full), "%s/%s", nup.raw_exefs_root, exefs[i].name);
         if (full_len < 0 || (size_t)full_len >= sizeof(full) ||
             (size_t)full_len >= sizeof(items[0].sd_path)) {
             nupLogf("[native-boot] refused: ExeFS path too long (%s)\n", exefs[i].name);

@@ -557,17 +557,19 @@ static bool read_game_npdm(FsFileSystem* sd, const NupEntry* entry, u8** out_buf
         return ok;
     }
 
-    static const char* const sufs[2] = { "/game/exefs/main.npdm", "/exefs/main.npdm" };
-    for (int i = 0; i < 2; i++) {
-        char p[FS_MAX_PATH];
-        snprintf(p, sizeof(p), "%s%s", entry->path, sufs[i]);
-        if (sd_read_file_alloc(sd, p, out_buf, out_sz, 0x4000) &&
-            *out_sz >= 0x80 && memcmp(*out_buf, "META", 4) == 0)
-            return true;
-        free(*out_buf);
-        *out_buf = NULL;
-        *out_sz = 0;
-    }
+    char p[FS_MAX_PATH];
+    if (!nupRawResolveExefsDir(sd, entry->path, p, sizeof(p)))
+        return false;
+    const size_t dir_len = strlen(p);
+    if (dir_len >= sizeof(p) - sizeof("/main.npdm"))
+        return false;
+    memcpy(p + dir_len, "/main.npdm", sizeof("/main.npdm"));
+    if (sd_read_file_alloc(sd, p, out_buf, out_sz, 0x4000) &&
+        *out_sz >= 0x80 && memcmp(*out_buf, "META", 4) == 0)
+        return true;
+    free(*out_buf);
+    *out_buf = NULL;
+    *out_sz = 0;
     return false;
 }
 

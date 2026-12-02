@@ -57,6 +57,10 @@ make
 
 Output: `nup-loader.nro` (and `.elf`).
 
+## Credits
+
+- [seighttt](https://gitlab.com/seighttt) — HOME menu forwarder / NCM / Switch 2 content patches.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

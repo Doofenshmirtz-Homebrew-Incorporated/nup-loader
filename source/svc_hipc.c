@@ -215,7 +215,7 @@ static int parse_dlc_index(const char* name) {
     int dec_val = 0;
     for (const char* p = name; *p; p++) {
         if (*p < '0' || *p > '9') { all_dec = false; break; }
-        dec_val = dec_val * 10 + (*p - '0');
+        if (dec_val < 0x1000) dec_val = dec_val * 10 + (*p - '0');
     }
     if (all_dec && dec_val > 0 && dec_val < 0x1000)
         return dec_val;

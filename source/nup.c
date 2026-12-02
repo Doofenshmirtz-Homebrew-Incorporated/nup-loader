@@ -58,24 +58,45 @@ static bool parse_npdm_title(const u8* buf, size_t len, u64* out_id) {
     return false;
 }
 
+static bool raw_is_dir(FsFileSystem* sd, const char* base, const char* sub) {
+    char probe[FS_MAX_PATH];
+    u32 et = 0;
+    return join_path(probe, sizeof(probe), base, sub, NULL) &&
+           R_SUCCEEDED(nupRawFsGetEntryType(sd, probe, &et)) && et == FsDirEntryType_Dir;
+}
+
+// A game folder holds exefs/ (base) and/or exefs_update/ (an update's ExeFS).
+static bool raw_has_exefs(FsFileSystem* sd, const char* game_dir) {
+    return raw_is_dir(sd, game_dir, "/exefs_update") || raw_is_dir(sd, game_dir, "/exefs");
+}
+
+// The ExeFS a RAW game runs from. An update's ExeFS is complete, so exefs_update/ replaces
+// exefs/ as a whole when present; files are never mixed between the two.
+static bool resolve_exefs_dir(FsFileSystem* sd, const char* game_dir, char* out, size_t out_sz) {
+    if (raw_is_dir(sd, game_dir, "/exefs_update"))
+        return join_path(out, out_sz, game_dir, "/exefs_update", NULL);
+    return join_path(out, out_sz, game_dir, "/exefs", NULL);
+}
+
 static bool resolve_raw_game_dir(FsFileSystem* sd, const char* dir_path,
                                  char* out_game_dir, size_t out_sz) {
     if (!sd || !dir_path || !dir_path[0] || !out_game_dir || out_sz == 0)
         return false;
-    char probe[FS_MAX_PATH];
-    u32 et = 0;
-
-    if (join_path(probe, sizeof(probe), dir_path, "/game/exefs", NULL) &&
-        R_SUCCEEDED(nupRawFsGetEntryType(sd, probe, &et)) && et == FsDirEntryType_Dir) {
-        return join_path(out_game_dir, out_sz, dir_path, "/game", NULL);
-    }
-
-    if (join_path(probe, sizeof(probe), dir_path, "/exefs", NULL) &&
-        R_SUCCEEDED(nupRawFsGetEntryType(sd, probe, &et)) && et == FsDirEntryType_Dir) {
+    char game[FS_MAX_PATH];
+    if (join_path(game, sizeof(game), dir_path, "/game", NULL) && raw_has_exefs(sd, game))
+        return join_path(out_game_dir, out_sz, game, "", NULL);
+    if (raw_has_exefs(sd, dir_path))
         return join_path(out_game_dir, out_sz, dir_path, "", NULL);
-    }
-
     return false;
+}
+
+bool nupRawResolveExefsDir(FsFileSystem* sd, const char* dir_path, char* out, size_t out_sz) {
+    if (!out || out_sz == 0)
+        return false;
+    out[0] = '\0';
+    char game_dir[0x300];
+    return resolve_raw_game_dir(sd, dir_path, game_dir, sizeof(game_dir)) &&
+           resolve_exefs_dir(sd, game_dir, out, out_sz);
 }
 
 bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
@@ -90,7 +111,7 @@ bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
         return false;
 
     char exefs_dir[FS_MAX_PATH];
-    if (!join_path(exefs_dir, sizeof(exefs_dir), game_dir, "/exefs", NULL))
+    if (!resolve_exefs_dir(sd, game_dir, exefs_dir, sizeof(exefs_dir)))
         return false;
 
     FsDir dir = {};
@@ -129,7 +150,7 @@ bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
                 has_main = true;
             if (strcmp(name, "main.npdm") == 0 && out_title_id) {
                 char npdm_path[FS_MAX_PATH];
-                if (join_path(npdm_path, sizeof(npdm_path), game_dir, "/exefs/main.npdm", NULL)) {
+                if (join_path(npdm_path, sizeof(npdm_path), exefs_dir, "/main.npdm", NULL)) {
                     FsFile nf = {};
                     if (R_SUCCEEDED(nupRawFsOpenFile(sd, npdm_path, FsOpenMode_Read, &nf))) {
                         u8 npdm[0x1000];
@@ -200,6 +221,8 @@ Result nupOpenRaw(NupArchive* nup, FsFileSystem* sd, const char* dir_path) {
         if (!join_path(nup->raw_root, sizeof(nup->raw_root), dir_path, "", NULL))
             return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
+    if (!resolve_exefs_dir(sd, nup->raw_root, nup->raw_exefs_root, sizeof(nup->raw_exefs_root)))
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     char sub_parent[0x300] = {};
     if (strip_program_subdir_tail(nup->raw_root, sub_parent, sizeof(sub_parent))) {
@@ -292,7 +315,7 @@ Result nupReadExefs(NupArchive* nup, const NupFileInfo* fi, u64 offset, void* ds
 
     if (!nup->raw_sd)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    if (!memchr(nup->raw_root, '\0', sizeof(nup->raw_root)))
+    if (!memchr(nup->raw_exefs_root, '\0', sizeof(nup->raw_exefs_root)) || !nup->raw_exefs_root[0])
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     const char* name_nul = (const char*)memchr(fi->name, '\0', sizeof(fi->name));
@@ -304,7 +327,7 @@ Result nupReadExefs(NupArchive* nup, const NupFileInfo* fi, u64 offset, void* ds
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     char fpath[FS_MAX_PATH];
-    if (!join_path(fpath, sizeof(fpath), nup->raw_root, "/exefs/", fi->name))
+    if (!join_path(fpath, sizeof(fpath), nup->raw_exefs_root, "/", fi->name))
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     FsFile f = {};
     Result rc = nupRawFsOpenFile(nup->raw_sd, fpath, FsOpenMode_Read, &f);

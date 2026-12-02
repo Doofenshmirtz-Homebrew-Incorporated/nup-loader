@@ -296,6 +296,7 @@ typedef struct {
     char raw_app_root[0x300];
     char raw_root[0x300];
     char raw_romfs_root[0x300];
+    char raw_exefs_root[0x300];   // exefs_update/ when present, else exefs/
     u64 title_id;
     bool has_romfs;
 
@@ -328,6 +329,9 @@ typedef struct {
     bool has_dlc;
 } NupArchive;
 
+// The ExeFS directory a RAW game folder runs from: <game>/exefs_update when present (an
+// update's complete ExeFS), else <game>/exefs. False when dir_path is not a RAW game.
+bool nupRawResolveExefsDir(FsFileSystem* sd, const char* dir_path, char* out, size_t out_sz);
 bool nupProbeRaw(FsFileSystem* sd, const char* dir_path, u64* out_title_id,
                  NupFileInfo* out_exefs, u32* out_exefs_count);
 Result nupOpenRaw(NupArchive* nup, FsFileSystem* sd, const char* dir_path);

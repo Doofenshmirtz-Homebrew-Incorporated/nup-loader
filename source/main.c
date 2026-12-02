@@ -210,32 +210,25 @@ static bool read_target_npdm(FsFileSystem* sd, const NupEntry* entry,
                              u8* buf, size_t buf_sz, u32* out_sz) {
     if (out_sz) *out_sz = 0;
     if (!sd || !entry || entry->is_nup || !buf || buf_sz < 0x80) return false;
-    const size_t base_len = strnlen(entry->path, sizeof(entry->path));
-    if (base_len == 0 || base_len >= sizeof(entry->path)) return false;
-    static const char* const suffixes[2] = { "/game/exefs/main.npdm", "/exefs/main.npdm" };
-    for (int i = 0; i < 2; i++) {
-        const size_t suf_len = strlen(suffixes[i]);
-        if (suf_len >= FS_MAX_PATH || base_len >= FS_MAX_PATH - suf_len)
-            continue;
-        char p[FS_MAX_PATH];
-        memcpy(p, entry->path, base_len);
-        memcpy(p + base_len, suffixes[i], suf_len + 1);
-        FsFile f = {};
-        if (R_FAILED(nupRawFsOpenFile(sd, p, FsOpenMode_Read, &f)))
-            continue;
-        s64 sz = 0;
-        u64 got = 0;
-        const bool ok = R_SUCCEEDED(nupRawFileGetSize(&f, &sz)) &&
-                        sz >= 0x80 && sz <= (s64)buf_sz &&
-                        R_SUCCEEDED(nupRawFileRead(&f, 0, buf, (u64)sz, &got)) &&
-                        got == (u64)sz && memcmp(buf, "META", 4) == 0;
-        fsFileClose(&f);
-        if (ok) {
-            if (out_sz) *out_sz = (u32)sz;
-            return true;
-        }
-    }
-    return false;
+    if (!memchr(entry->path, '\0', sizeof(entry->path))) return false;
+    char p[FS_MAX_PATH];
+    if (!nupRawResolveExefsDir(sd, entry->path, p, sizeof(p))) return false;
+    const size_t dir_len = strlen(p);
+    static const char npdm_name[] = "/main.npdm";
+    if (dir_len >= sizeof(p) - sizeof(npdm_name)) return false;
+    memcpy(p + dir_len, npdm_name, sizeof(npdm_name));
+    FsFile f = {};
+    if (R_FAILED(nupRawFsOpenFile(sd, p, FsOpenMode_Read, &f)))
+        return false;
+    s64 sz = 0;
+    u64 got = 0;
+    const bool ok = R_SUCCEEDED(nupRawFileGetSize(&f, &sz)) &&
+                    sz >= 0x80 && sz <= (s64)buf_sz &&
+                    R_SUCCEEDED(nupRawFileRead(&f, 0, buf, (u64)sz, &got)) &&
+                    got == (u64)sz && memcmp(buf, "META", 4) == 0;
+    fsFileClose(&f);
+    if (ok && out_sz) *out_sz = (u32)sz;
+    return ok;
 }
 
 static u32 read_target_sysres(FsFileSystem* sd, const NupEntry* entry) {
@@ -373,6 +366,8 @@ static u64 find_matching_donor(FsFileSystem* sd, Handle hen_sm, bool want_sw1, u
                 if (ncm_db_key_has_sw2_program(&dbs[s], &keys[i]) != 0 ||
                     ncm_title_has_sw2_upgrade(keys[i].id, dbs, db_rc, 3) != 0)
                     continue;
+                if (homeForwarderIsInstalled(sd, keys[i].id))
+                    continue;
                 if (!fallback)
                     fallback = keys[i].id;
                 char s1_nsp[0x80];
@@ -412,6 +407,8 @@ static u64 find_matching_donor(FsFileSystem* sd, Handle hen_sm, bool want_sw1, u
                 written <= 0 || written > max_keys)
                 continue;
             for (s32 i = 0; i < written; i++) {
+                if (homeForwarderIsInstalled(sd, keys[i].id))
+                    continue;
                 const u32 sr = query_title_sysres(sd, ldr_root, keys[i].id, (u8)storages[s], 1);
                 if (!chosen || sr > best_sysres) {
                     chosen = keys[i].id;
@@ -430,6 +427,8 @@ static u64 find_matching_donor(FsFileSystem* sd, Handle hen_sm, bool want_sw1, u
                 written <= 0 || written > max_keys)
                 continue;
             for (s32 i = 0; i < written; i++) {
+                if (homeForwarderIsInstalled(sd, keys[i].id))
+                    continue;
                 if (ncm_db_key_has_sw2_program(&dbs[s], &keys[i]) > 0 ||
                     ncm_title_has_sw2_upgrade(keys[i].id, dbs, db_rc, 3) > 0) {
                     fallback = keys[i].id;
@@ -1350,8 +1349,8 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
             nupLogf("[!] nupOpenRaw failed: 0x%x\n", rc);
             return rc;
         }
-        nupLogf("[2/6] RAW opened: %s exefs=%u romfs=%d (%s) app_root=%s\n",
-                entry->path, exefs_count, g_nup.has_romfs ? 1 : 0,
+        nupLogf("[2/6] RAW opened: %s exefs=%u (%s) romfs=%d (%s) app_root=%s\n",
+                entry->path, exefs_count, g_nup.raw_exefs_root, g_nup.has_romfs ? 1 : 0,
                 g_nup.raw_romfs_root[0] ? g_nup.raw_romfs_root : "none",
                 g_nup.raw_app_root);
     }
