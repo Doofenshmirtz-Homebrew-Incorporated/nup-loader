@@ -5,8 +5,10 @@
 #include "nup.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <setjmp.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -583,6 +585,11 @@ static void jpg_error_exit(j_common_ptr cinfo) {
     longjmp(err->env, 1);
 }
 
+#define HOME_ICON_MAX_DIM 4096u
+#define HOME_ICON_MAX_CHUNK_MALLOC (4u * 1024u * 1024u)
+#define HOME_ICON_JPEG_INIT_CAP 16384u
+#define HOME_ICON_JPEG_MAX_CAP (512u * 1024u)
+
 typedef struct {
     const u8* data;
     size_t size;
@@ -591,17 +598,21 @@ typedef struct {
 
 static void png_mem_read(png_structp png, png_bytep out, png_size_t len) {
     PngMemReader* r = (PngMemReader*)png_get_io_ptr(png);
-    if (!r || r->pos + len > r->size) {
+    if (!r || r->pos > r->size || len > r->size - r->pos || (len > 0 && (!r->data || !out))) {
         png_error(png, "EOF");
         return;
     }
-    memcpy(out, r->data + r->pos, len);
-    r->pos += len;
+    if (len > 0) {
+        memcpy(out, r->data + r->pos, len);
+        r->pos += len;
+    }
 }
 
 static bool decode_png_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, u32* out_h) {
+    if (!out_rgb || !out_w || !out_h)
+        return false;
     *out_rgb = NULL; *out_w = 0; *out_h = 0;
-    if (sz < 8 || png_sig_cmp(data, 0, 8) != 0)
+    if (!data || sz < 8 || png_sig_cmp(data, 0, 8) != 0)
         return false;
 
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
@@ -621,6 +632,9 @@ static bool decode_png_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, 
         return false;
     }
 
+    png_set_user_limits(png, HOME_ICON_MAX_DIM, HOME_ICON_MAX_DIM);
+    png_set_chunk_malloc_max(png, HOME_ICON_MAX_CHUNK_MALLOC);
+
     PngMemReader reader = { data, sz, 0 };
     png_set_read_fn(png, &reader, png_mem_read);
     png_read_info(png, info);
@@ -629,7 +643,7 @@ static bool decode_png_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, 
     const png_uint_32 h = png_get_image_height(png, info);
     const int color_type = png_get_color_type(png, info);
     const int bit_depth = png_get_bit_depth(png, info);
-    if (w == 0 || h == 0 || w > 4096 || h > 4096) {
+    if (w == 0 || h == 0 || w > HOME_ICON_MAX_DIM || h > HOME_ICON_MAX_DIM) {
         png_destroy_read_struct(&png, &info, NULL);
         return false;
     }
@@ -651,16 +665,20 @@ static bool decode_png_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, 
     png_read_update_info(png, info);
 
     const size_t rowbytes = png_get_rowbytes(png, info);
-    if (rowbytes != (size_t)w * 3) {
+    if (rowbytes != (size_t)w * 3 ||
+        (size_t)h > SIZE_MAX / rowbytes ||
+        (size_t)h > SIZE_MAX / sizeof(png_bytep)) {
         png_destroy_read_struct(&png, &info, NULL);
         return false;
     }
 
-    rgb = (u8*)malloc((size_t)w * (size_t)h * 3);
+    rgb = (u8*)malloc((size_t)h * rowbytes);
     rows = (png_bytep*)malloc((size_t)h * sizeof(png_bytep));
     if (!rgb || !rows) {
         free(rows);
         free(rgb);
+        rows = NULL;
+        rgb = NULL;
         png_destroy_read_struct(&png, &info, NULL);
         return false;
     }
@@ -670,6 +688,7 @@ static bool decode_png_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, 
     png_read_image(png, rows);
     png_read_end(png, NULL);
     free(rows);
+    rows = NULL;
     png_destroy_read_struct(&png, &info, NULL);
 
     *out_rgb = rgb;
@@ -678,88 +697,116 @@ static bool decode_png_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, 
     return true;
 }
 
-static bool decode_jpeg_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, u32* out_h,
-                            bool* out_passthrough_ok) {
-    *out_rgb = NULL; *out_w = 0; *out_h = 0;
-    if (out_passthrough_ok) *out_passthrough_ok = false;
-    if (sz < 4 || data[0] != 0xFF || data[1] != 0xD8)
+static bool decode_jpeg_rgb_impl(struct jpeg_decompress_struct* cinfo, JpgErrMgr* jerr,
+                                 const u8* data, size_t sz,
+                                 u8** rgb_slot, u32* out_w, u32* out_h,
+                                 bool* out_passthrough_ok) {
+    cinfo->err = jpeg_std_error(&jerr->pub);
+    jerr->pub.error_exit = jpg_error_exit;
+
+    if (setjmp(jerr->env))
         return false;
 
-    struct jpeg_decompress_struct cinfo;
-    JpgErrMgr jerr;
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpg_error_exit;
-
-    u8* volatile rgb = NULL;
-    if (setjmp(jerr.env)) {
-        free(rgb);
-        jpeg_destroy_decompress(&cinfo);
+    jpeg_create_decompress(cinfo);
+    jpeg_mem_src(cinfo, (const unsigned char*)data, (unsigned long)sz);
+    if (jpeg_read_header(cinfo, TRUE) != JPEG_HEADER_OK)
         return false;
-    }
-
-    jpeg_create_decompress(&cinfo);
-    jpeg_mem_src(&cinfo, (const unsigned char*)data, (unsigned long)sz);
-    if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
-        jpeg_destroy_decompress(&cinfo);
-        return false;
-    }
 
     if (out_passthrough_ok &&
-        cinfo.image_width == 256 && cinfo.image_height == 256 &&
-        !cinfo.progressive_mode && cinfo.jpeg_color_space == JCS_YCbCr &&
+        cinfo->image_width == 256 && cinfo->image_height == 256 &&
+        !cinfo->progressive_mode && cinfo->jpeg_color_space == JCS_YCbCr &&
         sz <= 0x20000) {
         *out_passthrough_ok = true;
-        jpeg_destroy_decompress(&cinfo);
         return true;
     }
 
-    if (cinfo.image_width == 0 || cinfo.image_height == 0 ||
-        cinfo.image_width > 4096 || cinfo.image_height > 4096) {
-        jpeg_destroy_decompress(&cinfo);
+    if (cinfo->image_width == 0 || cinfo->image_height == 0 ||
+        cinfo->image_width > HOME_ICON_MAX_DIM || cinfo->image_height > HOME_ICON_MAX_DIM)
         return false;
-    }
 
-    cinfo.out_color_space = JCS_RGB;
-    jpeg_start_decompress(&cinfo);
+    cinfo->out_color_space = JCS_RGB;
+    jpeg_start_decompress(cinfo);
 
-    const u32 w = cinfo.output_width;
-    const u32 h = cinfo.output_height;
+    const u32 w = cinfo->output_width;
+    const u32 h = cinfo->output_height;
+    if (w == 0 || h == 0 || w > HOME_ICON_MAX_DIM || h > HOME_ICON_MAX_DIM ||
+        cinfo->output_components != 3 ||
+        (size_t)w > SIZE_MAX / 3 ||
+        (size_t)h > SIZE_MAX / ((size_t)w * 3))
+        return false;
+
     const size_t stride = (size_t)w * 3;
-    rgb = (u8*)malloc(stride * (size_t)h);
-    if (!rgb) {
-        jpeg_destroy_decompress(&cinfo);
+    u8* rgb = (u8*)malloc(stride * (size_t)h);
+    if (!rgb)
         return false;
+    *rgb_slot = rgb;
+
+    while (cinfo->output_scanline < h) {
+        JSAMPROW row = rgb + (size_t)cinfo->output_scanline * stride;
+        if (jpeg_read_scanlines(cinfo, &row, 1) != 1)
+            return false;
     }
 
-    while (cinfo.output_scanline < h) {
-        JSAMPROW row = rgb + (size_t)cinfo.output_scanline * stride;
-        jpeg_read_scanlines(&cinfo, &row, 1);
-    }
-
-    jpeg_finish_decompress(&cinfo);
-    jpeg_destroy_decompress(&cinfo);
-
-    *out_rgb = rgb;
+    jpeg_finish_decompress(cinfo);
     *out_w = w;
     *out_h = h;
     return true;
 }
 
+static bool decode_jpeg_rgb(const u8* data, size_t sz, u8** out_rgb, u32* out_w, u32* out_h,
+                            bool* out_passthrough_ok) {
+    if (out_passthrough_ok) *out_passthrough_ok = false;
+    if (!out_rgb || !out_w || !out_h)
+        return false;
+    *out_rgb = NULL; *out_w = 0; *out_h = 0;
+    if (!data || sz < 4 || sz > ULONG_MAX || data[0] != 0xFF || data[1] != 0xD8)
+        return false;
+
+    struct jpeg_decompress_struct cinfo = {0};
+    JpgErrMgr jerr = {0};
+    u8* rgb = NULL;
+    const bool ok = decode_jpeg_rgb_impl(&cinfo, &jerr, data, sz, &rgb, out_w, out_h, out_passthrough_ok);
+    jpeg_destroy_decompress(&cinfo);
+    if (!ok) {
+        free(rgb);
+        *out_rgb = NULL;
+        *out_w = 0;
+        *out_h = 0;
+        if (out_passthrough_ok) *out_passthrough_ok = false;
+        return false;
+    }
+    *out_rgb = rgb;
+    return true;
+}
+
 static u8* resize_rgb_bilinear(const u8* src, u32 sw, u32 sh, u32 dw, u32 dh) {
+    if (!src || sw == 0 || sh == 0 || dw == 0 || dh == 0 ||
+        sw > HOME_ICON_MAX_DIM || sh > HOME_ICON_MAX_DIM ||
+        dw > HOME_ICON_MAX_DIM || dh > HOME_ICON_MAX_DIM ||
+        (size_t)dw > SIZE_MAX / 3 ||
+        (size_t)dh > SIZE_MAX / ((size_t)dw * 3))
+        return NULL;
+
     u8* dst = (u8*)malloc((size_t)dw * (size_t)dh * 3);
     if (!dst) return NULL;
 
     for (u32 y = 0; y < dh; y++) {
         const float gy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
-        const int y0 = gy < 0.0f ? 0 : (int)gy;
+        int y0 = gy < 0.0f ? 0 : (int)gy;
+        if (y0 >= (int)sh) y0 = (int)sh - 1;
         const int y1 = (y0 + 1 < (int)sh) ? (y0 + 1) : ((int)sh - 1);
-        const float fy = gy < 0.0f ? 0.0f : (gy - (float)y0);
+        float fy = gy < 0.0f ? 0.0f : (gy - (float)y0);
+        if (fy < 0.0f) fy = 0.0f;
+        if (fy > 1.0f) fy = 1.0f;
 
         for (u32 x = 0; x < dw; x++) {
             const float gx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
-            const int x0 = gx < 0.0f ? 0 : (int)gx;
+            int x0 = gx < 0.0f ? 0 : (int)gx;
+            if (x0 >= (int)sw) x0 = (int)sw - 1;
             const int x1 = (x0 + 1 < (int)sw) ? (x0 + 1) : ((int)sw - 1);
-            const float fx = gx < 0.0f ? 0.0f : (gx - (float)x0);
+            float fx = gx < 0.0f ? 0.0f : (gx - (float)x0);
+            if (fx < 0.0f) fx = 0.0f;
+            if (fx > 1.0f) fx = 1.0f;
 
             const u8* p00 = src + ((size_t)y0 * sw + (size_t)x0) * 3;
             const u8* p10 = src + ((size_t)y0 * sw + (size_t)x1) * 3;
@@ -780,51 +827,114 @@ static u8* resize_rgb_bilinear(const u8* src, u32 sw, u32 sh, u32 dw, u32 dh) {
     return dst;
 }
 
-static bool encode_baseline_jpeg_256(const u8* rgb256, int quality, u8** out_jpg, size_t* out_sz) {
-    *out_jpg = NULL; *out_sz = 0;
-    struct jpeg_compress_struct cinfo;
-    JpgErrMgr jerr;
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpg_error_exit;
+typedef struct {
+    struct jpeg_destination_mgr pub;
+    u8* buf;
+    size_t cap;
+    size_t len;
+} JpgMemDest;
 
-    unsigned char* volatile mem = NULL;
-    unsigned long mem_sz = 0;
-    if (setjmp(jerr.env)) {
-        free(mem);
-        jpeg_destroy_compress(&cinfo);
-        return false;
+static void jpg_mem_init_dest(j_compress_ptr cinfo) {
+    JpgMemDest* d = (JpgMemDest*)cinfo->dest;
+    d->buf = (u8*)malloc(HOME_ICON_JPEG_INIT_CAP);
+    if (!d->buf) {
+        d->cap = 0;
+        d->len = 0;
+        (*cinfo->err->error_exit)((j_common_ptr)cinfo);
+        return;
     }
+    d->cap = HOME_ICON_JPEG_INIT_CAP;
+    d->len = 0;
+    d->pub.next_output_byte = d->buf;
+    d->pub.free_in_buffer = d->cap;
+}
 
-    jpeg_create_compress(&cinfo);
-    jpeg_mem_dest(&cinfo, (unsigned char**)&mem, &mem_sz);
+static boolean jpg_mem_empty_output_buffer(j_compress_ptr cinfo) {
+    JpgMemDest* d = (JpgMemDest*)cinfo->dest;
+    if (d->cap == 0 || d->cap > HOME_ICON_JPEG_MAX_CAP / 2u) {
+        (*cinfo->err->error_exit)((j_common_ptr)cinfo);
+        return FALSE;
+    }
+    const size_t new_cap = d->cap * 2u;
+    u8* next = (u8*)realloc(d->buf, new_cap);
+    if (!next) {
+        (*cinfo->err->error_exit)((j_common_ptr)cinfo);
+        return FALSE;
+    }
+    const size_t old_cap = d->cap;
+    d->buf = next;
+    d->cap = new_cap;
+    d->len = old_cap;
+    d->pub.next_output_byte = d->buf + old_cap;
+    d->pub.free_in_buffer = new_cap - old_cap;
+    return TRUE;
+}
 
-    cinfo.image_width = 256;
-    cinfo.image_height = 256;
-    cinfo.input_components = 3;
-    cinfo.in_color_space = JCS_RGB;
-    jpeg_set_defaults(&cinfo);
-    jpeg_set_quality(&cinfo, quality, TRUE);
-    jpeg_start_compress(&cinfo, TRUE);
+static void jpg_mem_term_destination(j_compress_ptr cinfo) {
+    JpgMemDest* d = (JpgMemDest*)cinfo->dest;
+    if (d->pub.free_in_buffer > d->cap) {
+        (*cinfo->err->error_exit)((j_common_ptr)cinfo);
+        return;
+    }
+    d->len = d->cap - d->pub.free_in_buffer;
+}
+
+static bool encode_baseline_jpeg_256_impl(struct jpeg_compress_struct* cinfo, JpgErrMgr* jerr,
+                                          JpgMemDest* dest, const u8* rgb256, int quality) {
+    cinfo->err = jpeg_std_error(&jerr->pub);
+    jerr->pub.error_exit = jpg_error_exit;
+
+    if (setjmp(jerr->env))
+        return false;
+
+    jpeg_create_compress(cinfo);
+    dest->pub.init_destination = jpg_mem_init_dest;
+    dest->pub.empty_output_buffer = jpg_mem_empty_output_buffer;
+    dest->pub.term_destination = jpg_mem_term_destination;
+    cinfo->dest = &dest->pub;
+
+    cinfo->image_width = 256;
+    cinfo->image_height = 256;
+    cinfo->input_components = 3;
+    cinfo->in_color_space = JCS_RGB;
+    jpeg_set_defaults(cinfo);
+    jpeg_set_quality(cinfo, quality, TRUE);
+    jpeg_start_compress(cinfo, TRUE);
 
     const size_t stride = 256 * 3;
-    while (cinfo.next_scanline < 256) {
-        JSAMPROW row = (JSAMPROW)(rgb256 + (size_t)cinfo.next_scanline * stride);
-        jpeg_write_scanlines(&cinfo, &row, 1);
+    while (cinfo->next_scanline < 256) {
+        JSAMPROW row = (JSAMPROW)(rgb256 + (size_t)cinfo->next_scanline * stride);
+        if (jpeg_write_scanlines(cinfo, &row, 1) != 1)
+            return false;
     }
 
-    jpeg_finish_compress(&cinfo);
-    jpeg_destroy_compress(&cinfo);
+    jpeg_finish_compress(cinfo);
+    return true;
+}
 
-    if (!mem || mem_sz <= 16) {
-        free(mem);
+static bool encode_baseline_jpeg_256(const u8* rgb256, int quality, u8** out_jpg, size_t* out_sz) {
+    if (!out_jpg || !out_sz)
+        return false;
+    *out_jpg = NULL; *out_sz = 0;
+    if (!rgb256)
+        return false;
+
+    struct jpeg_compress_struct cinfo = {0};
+    JpgErrMgr jerr = {0};
+    JpgMemDest dest = {0};
+    const bool ok = encode_baseline_jpeg_256_impl(&cinfo, &jerr, &dest, rgb256, quality);
+    jpeg_destroy_compress(&cinfo);
+    if (!ok || !dest.buf || dest.len <= 16) {
+        free(dest.buf);
         return false;
     }
-    *out_jpg = mem;
-    *out_sz = (size_t)mem_sz;
+    *out_jpg = dest.buf;
+    *out_sz = dest.len;
     return true;
 }
 
 static bool convert_image_to_switch_icon(const u8* data, size_t sz, u8** out_jpg, size_t* out_sz) {
+    if (!out_jpg || !out_sz) return false;
     *out_jpg = NULL; *out_sz = 0;
     if (!data || sz < 8) return false;
 
