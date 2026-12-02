@@ -2159,8 +2159,8 @@ static void rebase_cross_module_refs(ModuleSet* set) {
             if ((u32)(rela[i].r_info & 0xffffffffu) != 1027u) // R_AARCH64_RELATIVE
                 continue;
             const u64 off = (u64)rela[i].r_offset;
-            if (off < mod->data_mem_off || off > mod->total_size ||
-                mod->total_size - off < sizeof(u64))
+            if (off < mod->data_mem_off || (off & 7u) != 0 ||
+                off > mod->total_size || mod->total_size - off < sizeof(u64))
                 continue;
             u64* slot = (u64*)(uintptr_t)(mod->nso_base + off);
             if (*slot >= mod->nso_base && *slot - mod->nso_base < mod->total_size)
