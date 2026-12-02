@@ -1900,13 +1900,19 @@ static void format_save_dir(u64 app_id, u8 save_type, u16 index, u64 sys_id, cha
 }
 
 // fsp-srv commands that open raw NAND storage or write, format, corrupt or
-// wipe it. None of them is virtualized, so they must never reach the real FS.
+// wipe it, that change FS-wide state for every process (keys, time, SD
+// encryption and access, save root, access log mode, debug options, storage
+// lifecycle), or that open system-only objects. None of them is virtualized,
+// so they must never reach the real FS.
 static bool is_nand_blocked_fsp_cmd(u32 cmd) {
     switch (cmd) {
     case 11u:   // OpenBisFileSystem
     case 12u:   // OpenBisStorage
+    case 13u:   // InvalidateBisCache
     case 19u:   // FormatSdCardFileSystem
     case 21u:   // DeleteSaveDataFileSystem
+    case 38u:   // DetachSdCard
+    case 39u:   // ShutdownStorage
     case 64u:   // OpenSaveDataInternalStorageFileSystem
     case 65u:   // UpdateSaveDataMacForDebug
     case 100u:  // OpenImageDirectoryFileSystem
@@ -1918,7 +1924,28 @@ static bool is_nand_blocked_fsp_cmd(u32 cmd) {
     case 603u:  // CorruptSaveDataFileSystem
     case 604u:  // CreatePaddingFile
     case 605u:  // DeleteAllPaddingFiles
+    case 607u:  // RegisterExternalKey
+    case 608u:  // UnregisterAllExternalKey
+    case 611u:  // SetCurrentPosixTimeWithTimeDifference
     case 614u:  // CorruptSaveDataFileSystemBySaveDataSpaceId
+    case 617u:  // UnregisterExternalKey
+    case 620u:  // SetSdCardEncryptionSeed
+    case 630u:  // SetSdCardAccessibility
+    case 650u:  // RegisterTicketVersionKeys (Switch 2)
+    case 651u:  // RegisterCpDeviceUniqueKey (Switch 2)
+    case 1000u: // SetBisRootForHost
+    case 1001u: // SetSaveDataSize
+    case 1002u: // SetSaveDataRootPath
+    case 1003u: // DisableAutoSaveDataCreation
+    case 1004u: // SetGlobalAccessLogMode
+    case 1007u: // RegisterUpdatePartition
+    case 1008u: // OpenRegisteredUpdatePartition
+    case 1013u: // UnsetSaveDataRootPath
+    case 1018u: // SetDebugOption
+    case 1019u: // UnsetDebugOption
+    case 1020u: // OpenMemoryStressor
+    case 1100u: // OverrideSaveDataTransferTokenSignVerificationKey
+    case 1101u: // OverrideSaveDataTransferKeyForTest
     case 1110u: // CorruptSaveDataFileSystemByOffset
     case 1300u: // OpenBisWiper
         return true;
