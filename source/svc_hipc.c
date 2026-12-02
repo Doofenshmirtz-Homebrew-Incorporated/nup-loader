@@ -2458,6 +2458,24 @@ static Result ipc_user_buffer_check(u64 addr, u64 size) {
     return 0;
 }
 
+// handle_fsp_srv_ipc() passes a request it cannot parse straight to the real FS,
+// so a CMIF message laid out past the 0x100-byte snapshot (descriptors in a larger
+// user buffer) or with a header the parser rejects would skip every fsp-srv guard.
+// Refuse such messages here; Close (type 2) and TIPC (type >= 16) are left as-is.
+static bool fsp_refuse_unparsed(u64* regs, const TrackedSession* sess, u8* m, const u8* req_buf) {
+    const u32 msg_type = rd32(req_buf) & 0xFFFFu;
+    if (msg_type == 2u || msg_type >= 16u)
+        return false;
+    ParsedIpc req;
+    if (parse_ipc_request(req_buf, sess->is_domain, &req))
+        return false;
+    nupLogf("[svc-fs] BLOCKED unparsed fsp-srv message (type %u)\n", msg_type);
+    const bool dom = sess->is_domain && msg_type != 5u && msg_type != 7u;
+    write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+    regs[0] = 0;
+    return true;
+}
+
 // --- Central SVC Dispatcher (called from svc_entry.s on private 64 KiB stack) ---
 
 int nupSvcDispatch(u64* regs, u32 svc_num) {
@@ -2626,7 +2644,8 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         else if (snap.kind == SESS_AOC)
             handled = handle_aoc_ipc(regs, h, m, req_buf, snap.is_domain, with_ubuf, ubuf_sz);
         else if (snap.kind == SESS_FSP_SRV)
-            handled = handle_fsp_srv_ipc(regs, h, &snap, m, req_buf, with_ubuf, ubuf_sz);
+            handled = fsp_refuse_unparsed(regs, &snap, m, req_buf) ||
+                      handle_fsp_srv_ipc(regs, h, &snap, m, req_buf, with_ubuf, ubuf_sz);
         else if (snap.kind == SESS_BCAT)
             handled = handle_bcat_ipc(regs, h, m, req_buf, snap.is_domain, with_ubuf, ubuf_sz);
 
