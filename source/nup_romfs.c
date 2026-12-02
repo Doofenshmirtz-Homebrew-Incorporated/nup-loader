@@ -157,7 +157,8 @@ static Result nup_ext_read(void* ctx, u32 token, u64 file_off, void* dst, u64 si
     if (!nup || !nup->open || !nup->files || token >= nup->file_count)
         return nup_read_failed(token, file_off, size, MAKERESULT(Module_Libnx, LibnxError_BadInput));
     const NupFileEntry* fe = &nup->files[token];
-    if (file_off > fe->size || size > fe->size - file_off)
+    if (file_off > fe->size || size > fe->size - file_off ||
+        fe->size > (u64)INT64_MAX || fe->data_off > (u64)INT64_MAX - fe->size)
         return nup_read_failed(token, file_off, size, MAKERESULT(Module_Libnx, LibnxError_BadInput));
     u8* out = (u8*)dst;
     const u64 base = fe->data_off + file_off;
