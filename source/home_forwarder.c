@@ -32,9 +32,35 @@ static void set_msg(char* out, size_t sz, const char* fmt, ...) {
     va_end(ap);
 }
 
+static bool join_sd_path(char* dst, size_t dst_sz, const char* base, const char* suffix) {
+    if (!dst || dst_sz == 0)
+        return false;
+    dst[0] = '\0';
+    if (!base || !suffix || base[0] != '/' || suffix[0] != '/')
+        return false;
+    size_t blen = strnlen(base, dst_sz);
+    const size_t slen = strnlen(suffix, dst_sz);
+    if (blen >= dst_sz || slen >= dst_sz)
+        return false;
+    while (blen > 1 && base[blen - 1] == '/')
+        blen--;
+    const size_t base_copy = (blen == 1) ? 0u : blen;
+    if (slen >= dst_sz - base_copy)
+        return false;
+    if (base_copy > 0)
+        memcpy(dst, base, base_copy);
+    memcpy(dst + base_copy, suffix, slen);
+    dst[base_copy + slen] = '\0';
+    return true;
+}
+
 static bool sd_read_file_alloc(FsFileSystem* sd, const char* path, u8** out_buf, size_t* out_sz, size_t max_sz) {
+    if (!out_buf || !out_sz)
+        return false;
     *out_buf = NULL;
     *out_sz = 0;
+    if (!sd || !path || path[0] != '/' || strnlen(path, FS_MAX_PATH) >= FS_MAX_PATH || max_sz == 0)
+        return false;
     FsFile f = {};
     if (R_FAILED(nupRawFsOpenFile(sd, path, FsOpenMode_Read, &f)))
         return false;
@@ -60,20 +86,171 @@ static bool sd_read_file_alloc(FsFileSystem* sd, const char* path, u8** out_buf,
     return true;
 }
 
-static bool sd_write_file(FsFileSystem* sd, const char* path, const void* data, size_t sz) {
-    nupRawFsDeleteFile(sd, path);
-    if (R_FAILED(nupRawFsCreateFile(sd, path, (s64)sz, 0)))
-        return false;
-    FsFile f = {};
-    if (R_FAILED(nupRawFsOpenFile(sd, path, FsOpenMode_Write, &f))) {
-        nupRawFsDeleteFile(sd, path);
+static bool sd_is_path_not_found(Result rc) {
+    return R_VALUE(rc) == MAKERESULT(2u, 1u);
+}
+
+static bool sd_delete_if_present(FsFileSystem* sd, const char* path) {
+    const Result rc = nupRawFsDeleteFile(sd, path);
+    if (R_FAILED(rc) && !sd_is_path_not_found(rc)) {
+        nupLogf("[home] failed to delete %s (rc=0x%x)\n", path, rc);
         return false;
     }
-    const Result rc = nupRawFileWrite(&f, 0, data, (u64)sz, FsWriteOption_Flush);
-    nupRawFileFlush(&f);
+    return true;
+}
+
+static bool make_sibling_path(char* dst, size_t dst_sz, const char* path, const char* ext) {
+    if (!dst || dst_sz == 0)
+        return false;
+    dst[0] = '\0';
+    if (!path || !ext || path[0] != '/')
+        return false;
+    const size_t plen = strnlen(path, dst_sz);
+    const size_t elen = strnlen(ext, dst_sz);
+    if (plen >= dst_sz || elen >= dst_sz || elen >= dst_sz - plen)
+        return false;
+    memcpy(dst, path, plen);
+    memcpy(dst + plen, ext, elen);
+    dst[plen + elen] = '\0';
+    return true;
+}
+
+static bool sd_stage_file(FsFileSystem* sd, const char* tmp_path, const void* data, size_t sz,
+                          bool* out_cleanup_failed) {
+    if (out_cleanup_failed)
+        *out_cleanup_failed = false;
+    if (!sd || !tmp_path || tmp_path[0] != '/' || strnlen(tmp_path, FS_MAX_PATH) >= FS_MAX_PATH ||
+        (sz > 0 && !data) || sz > (size_t)INT64_MAX)
+        return false;
+    const Result create_rc = nupRawFsCreateFile(sd, tmp_path, (s64)sz, 0);
+    if (R_FAILED(create_rc)) {
+        nupLogf("[home] failed to create %s (rc=0x%x)\n", tmp_path, create_rc);
+        return false;
+    }
+    FsFile f = {};
+    if (R_FAILED(nupRawFsOpenFile(sd, tmp_path, FsOpenMode_Write, &f))) {
+        bool clean_ok = sd_delete_if_present(sd, tmp_path);
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc)) {
+            nupLogf("[home] cleanup commit failed for %s (rc=0x%x)\n", tmp_path, crc);
+            clean_ok = false;
+        }
+        if (out_cleanup_failed && !clean_ok)
+            *out_cleanup_failed = true;
+        return false;
+    }
+    Result rc = 0;
+    if (sz > 0)
+        rc = nupRawFileWrite(&f, 0, data, (u64)sz, FsWriteOption_Flush);
+    if (R_SUCCEEDED(rc))
+        rc = nupRawFileFlush(&f);
     serviceClose(&f.s);
-    nupRawFsCommit(sd);
-    return R_SUCCEEDED(rc);
+    if (R_SUCCEEDED(rc))
+        rc = nupRawFsCommit(sd);
+    if (R_FAILED(rc)) {
+        bool clean_ok = sd_delete_if_present(sd, tmp_path);
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc)) {
+            nupLogf("[home] cleanup commit failed for %s (rc=0x%x)\n", tmp_path, crc);
+            clean_ok = false;
+        }
+        if (out_cleanup_failed && !clean_ok)
+            *out_cleanup_failed = true;
+        return false;
+    }
+    return true;
+}
+
+static bool sd_publish_staged_file(FsFileSystem* sd, const char* tmp_path,
+                                   const char* dst_path, const char* bak_path,
+                                   bool allow_replace, bool* out_had_bak,
+                                   bool* out_rollback_incomplete) {
+    if (out_had_bak)
+        *out_had_bak = false;
+    if (out_rollback_incomplete)
+        *out_rollback_incomplete = false;
+    if (!sd || !tmp_path || !dst_path || (allow_replace && !bak_path))
+        return false;
+    bool had_old = false;
+    u32 et = 0;
+    const Result type_rc = nupRawFsGetEntryType(sd, dst_path, &et);
+    if (!allow_replace) {
+        if (!sd_is_path_not_found(type_rc)) {
+            nupLogf("[home] destination %s already exists or unreadable (rc=0x%x)\n", dst_path, type_rc);
+            return false;
+        }
+    } else {
+        u32 bak_et = 0;
+        const Result bak_rc = nupRawFsGetEntryType(sd, bak_path, &bak_et);
+        if (!sd_is_path_not_found(bak_rc)) {
+            nupLogf("[home] backup %s already exists or unreadable (rc=0x%x)\n", bak_path, bak_rc);
+            return false;
+        }
+        if (R_SUCCEEDED(type_rc)) {
+            if (et != FsDirEntryType_File)
+                return false;
+            if (R_FAILED(nupRawFsRenameFile(sd, dst_path, bak_path)))
+                return false;
+            had_old = true;
+        } else if (!sd_is_path_not_found(type_rc)) {
+            return false;
+        }
+    }
+
+    bool promoted = false;
+    Result rc = nupRawFsRenameFile(sd, tmp_path, dst_path);
+    if (R_SUCCEEDED(rc)) {
+        promoted = true;
+        rc = nupRawFsCommit(sd);
+    }
+    if (R_FAILED(rc)) {
+        bool rb_ok = true;
+        if (promoted && !sd_delete_if_present(sd, dst_path))
+            rb_ok = false;
+        if (had_old) {
+            const Result rrc = nupRawFsRenameFile(sd, bak_path, dst_path);
+            if (R_FAILED(rrc)) {
+                nupLogf("[home] failed to restore %s from %s (rc=0x%x)\n", dst_path, bak_path, rrc);
+                rb_ok = false;
+            }
+        }
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc)) {
+            nupLogf("[home] rollback commit failed for %s (rc=0x%x)\n", dst_path, crc);
+            rb_ok = false;
+        }
+        if (out_rollback_incomplete && !rb_ok)
+            *out_rollback_incomplete = true;
+        return false;
+    }
+    if (out_had_bak)
+        *out_had_bak = had_old;
+    return true;
+}
+
+static bool sd_write_file(FsFileSystem* sd, const char* path, const void* data, size_t sz) {
+    char tmp_path[FS_MAX_PATH];
+    char bak_path[FS_MAX_PATH];
+    if (!make_sibling_path(tmp_path, sizeof(tmp_path), path, ".tmp") ||
+        !make_sibling_path(bak_path, sizeof(bak_path), path, ".bak"))
+        return false;
+    if (!sd_stage_file(sd, tmp_path, data, sz, NULL))
+        return false;
+    bool had_bak = false;
+    if (!sd_publish_staged_file(sd, tmp_path, path, bak_path, true, &had_bak, NULL)) {
+        sd_delete_if_present(sd, tmp_path);
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc))
+            nupLogf("[home] cleanup commit failed for %s (rc=0x%x)\n", tmp_path, crc);
+        return false;
+    }
+    if (had_bak) {
+        sd_delete_if_present(sd, bak_path);
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc))
+            nupLogf("[home] cleanup commit failed for %s (rc=0x%x)\n", bak_path, crc);
+    }
+    return true;
 }
 
 static int hex_nib(char c) {
@@ -422,7 +599,10 @@ static bool build_romfs_nca(u64 title_id, u8 content_type,
 
 // --- NCM / NS helpers ---
 
-static Result ncm_install_nca(NcmContentStorage* cs, const u8 id[16], const u8* nca, size_t sz) {
+static Result ncm_install_nca(NcmContentStorage* cs, const u8 id[16], const u8* nca, size_t sz,
+                              bool* out_ph_cleanup_failed) {
+    if (out_ph_cleanup_failed)
+        *out_ph_cleanup_failed = false;
     NcmPlaceHolderId ph = {};
     Result rc = ncmContentStorageGeneratePlaceHolderId(cs, &ph);
     if (R_FAILED(rc)) return rc;
@@ -436,7 +616,12 @@ static Result ncm_install_nca(NcmContentStorage* cs, const u8 id[16], const u8* 
         const size_t n = (sz - off > chunk) ? chunk : (sz - off);
         rc = ncmContentStorageWritePlaceHolder(cs, &ph, off, nca + off, n);
         if (R_FAILED(rc)) {
-            ncmContentStorageDeletePlaceHolder(cs, &ph);
+            const Result drc = ncmContentStorageDeletePlaceHolder(cs, &ph);
+            if (R_FAILED(drc)) {
+                nupLogf("[home] failed to delete NCM placeholder (rc=0x%x)\n", drc);
+                if (out_ph_cleanup_failed)
+                    *out_ph_cleanup_failed = true;
+            }
             return rc;
         }
     }
@@ -444,8 +629,14 @@ static Result ncm_install_nca(NcmContentStorage* cs, const u8 id[16], const u8* 
     if (R_SUCCEEDED(ncmContentStorageHas(cs, &has, &cid)) && has)
         ncmContentStorageDelete(cs, &cid);
     rc = ncmContentStorageRegister(cs, &cid, &ph);
-    if (R_FAILED(rc))
-        ncmContentStorageDeletePlaceHolder(cs, &ph);
+    if (R_FAILED(rc)) {
+        const Result drc = ncmContentStorageDeletePlaceHolder(cs, &ph);
+        if (R_FAILED(drc)) {
+            nupLogf("[home] failed to delete NCM placeholder (rc=0x%x)\n", drc);
+            if (out_ph_cleanup_failed)
+                *out_ph_cleanup_failed = true;
+        }
+    }
     return rc;
 }
 
@@ -514,6 +705,186 @@ static Result probe_open_code_fs(u64 title_id, u8 storage_id, u8* out_has_data) 
     return rc;
 }
 
+static bool write_sd_markers(FsFileSystem* sd, const char* ipath, const void* ids, size_t ids_sz,
+                             const char* tpath, const void* path, size_t path_len,
+                             bool* out_ids_had_bak, bool* out_rollback_incomplete) {
+    if (out_ids_had_bak)
+        *out_ids_had_bak = false;
+    if (out_rollback_incomplete)
+        *out_rollback_incomplete = false;
+    char ipath_tmp[96], ipath_bak[96], tpath_tmp[96];
+    if (!make_sibling_path(ipath_tmp, sizeof(ipath_tmp), ipath, ".tmp") ||
+        !make_sibling_path(ipath_bak, sizeof(ipath_bak), ipath, ".bak") ||
+        !make_sibling_path(tpath_tmp, sizeof(tpath_tmp), tpath, ".tmp"))
+        return false;
+    bool stage_clean_failed = false;
+    if (!sd_stage_file(sd, ipath_tmp, ids, ids_sz, &stage_clean_failed)) {
+        if (out_rollback_incomplete && stage_clean_failed)
+            *out_rollback_incomplete = true;
+        return false;
+    }
+    if (!sd_stage_file(sd, tpath_tmp, path, path_len, &stage_clean_failed)) {
+        bool rb_ok = !stage_clean_failed;
+        if (!sd_delete_if_present(sd, ipath_tmp))
+            rb_ok = false;
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc)) {
+            nupLogf("[home] cleanup commit failed for %s (rc=0x%x)\n", ipath_tmp, crc);
+            rb_ok = false;
+        }
+        if (out_rollback_incomplete && !rb_ok)
+            *out_rollback_incomplete = true;
+        return false;
+    }
+    bool ids_had_bak = false;
+    bool rb_inc = false;
+    if (!sd_publish_staged_file(sd, ipath_tmp, ipath, ipath_bak, true, &ids_had_bak, &rb_inc)) {
+        bool rb_ok = !rb_inc;
+        if (!sd_delete_if_present(sd, ipath_tmp))
+            rb_ok = false;
+        if (!sd_delete_if_present(sd, tpath_tmp))
+            rb_ok = false;
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc)) {
+            nupLogf("[home] cleanup commit failed for staged markers (rc=0x%x)\n", crc);
+            rb_ok = false;
+        }
+        if (out_rollback_incomplete && !rb_ok)
+            *out_rollback_incomplete = true;
+        return false;
+    }
+    if (!sd_publish_staged_file(sd, tpath_tmp, tpath, NULL, false, NULL, &rb_inc)) {
+        bool rb_ok = !rb_inc;
+        if (!sd_delete_if_present(sd, ipath))
+            rb_ok = false;
+        if (ids_had_bak) {
+            const Result rrc = nupRawFsRenameFile(sd, ipath_bak, ipath);
+            if (R_FAILED(rrc)) {
+                nupLogf("[home] failed to restore %s from %s (rc=0x%x)\n", ipath, ipath_bak, rrc);
+                rb_ok = false;
+            }
+        }
+        if (!sd_delete_if_present(sd, tpath_tmp))
+            rb_ok = false;
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc)) {
+            nupLogf("[home] rollback commit failed for markers (rc=0x%x)\n", crc);
+            rb_ok = false;
+        }
+        if (out_rollback_incomplete && !rb_ok)
+            *out_rollback_incomplete = true;
+        return false;
+    }
+    if (out_ids_had_bak)
+        *out_ids_had_bak = ids_had_bak;
+    return true;
+}
+
+static bool remove_sd_markers(FsFileSystem* sd, const char* tpath, const char* ipath,
+                              const char* ipath_bak, bool restore_ids_bak) {
+    const bool ok_txt = sd_delete_if_present(sd, tpath);
+    const bool ok_ids = ok_txt && sd_delete_if_present(sd, ipath);
+    bool ok_restore = ok_ids;
+    if (ok_ids && restore_ids_bak && ipath_bak) {
+        const Result rrc = nupRawFsRenameFile(sd, ipath_bak, ipath);
+        if (R_FAILED(rrc)) {
+            nupLogf("[home] failed to restore %s from %s (rc=0x%x)\n", ipath, ipath_bak, rrc);
+            ok_restore = false;
+        }
+    }
+    const Result crc = nupRawFsCommit(sd);
+    if (R_FAILED(crc)) {
+        nupLogf("[home] marker removal commit failed (rc=0x%x)\n", crc);
+        return false;
+    }
+    return ok_txt && ok_ids && ok_restore;
+}
+
+static bool rollback_ncm_registration(u64 title_id, NcmStorageId st,
+                                      const NcmContentMetaKey* mkey,
+                                      const u8 prog_id[16],
+                                      const u8 ctrl_id[16],
+                                      const u8 meta_id[16],
+                                      bool db_touched,
+                                      const bool installed_cids[3]) {
+    const bool any_cid = installed_cids[0] || installed_cids[1] || installed_cids[2];
+    if (!db_touched && !any_cid)
+        return true;
+
+    Result rc = ncmInitialize();
+    if (R_FAILED(rc)) {
+        nupLogf("[home] rollback ncmInitialize %016llx failed 0x%x\n",
+                (unsigned long long)title_id, rc);
+        return false;
+    }
+
+    bool meta_gone = !db_touched;
+    if (db_touched) {
+        NcmContentMetaDatabase db = {};
+        rc = ncmOpenContentMetaDatabase(&db, st);
+        if (R_SUCCEEDED(rc)) {
+            bool has = false;
+            Result hrc = ncmContentMetaDatabaseHas(&db, &has, mkey);
+            if (R_FAILED(hrc)) {
+                nupLogf("[home] rollback NCM meta has %016llx failed 0x%x\n",
+                        (unsigned long long)title_id, hrc);
+            } else if (!has) {
+                meta_gone = true;
+            } else {
+                Result rrc = ncmContentMetaDatabaseRemove(&db, mkey);
+                if (R_SUCCEEDED(rrc))
+                    rrc = ncmContentMetaDatabaseCommit(&db);
+                if (R_SUCCEEDED(rrc))
+                    meta_gone = true;
+                else
+                    nupLogf("[home] rollback NCM meta remove %016llx failed 0x%x\n",
+                            (unsigned long long)title_id, rrc);
+            }
+            ncmContentMetaDatabaseClose(&db);
+        } else {
+            nupLogf("[home] rollback open NCM db %016llx failed 0x%x\n",
+                    (unsigned long long)title_id, rc);
+        }
+    }
+
+    bool ok = meta_gone;
+    if (meta_gone && any_cid) {
+        NcmContentStorage cs = {};
+        rc = ncmOpenContentStorage(&cs, st);
+        if (R_SUCCEEDED(rc)) {
+            const u8* cids[3] = { prog_id, ctrl_id, meta_id };
+            for (int i = 0; i < 3; i++) {
+                if (!installed_cids[i])
+                    continue;
+                NcmContentId cid = {};
+                memcpy(&cid, cids[i], 16);
+                bool has = false;
+                Result hrc = ncmContentStorageHas(&cs, &has, &cid);
+                if (R_FAILED(hrc)) {
+                    nupLogf("[home] rollback NCM has %d for %016llx failed 0x%x\n",
+                            i, (unsigned long long)title_id, hrc);
+                    ok = false;
+                } else if (has) {
+                    const Result drc = ncmContentStorageDelete(&cs, &cid);
+                    if (R_FAILED(drc)) {
+                        nupLogf("[home] rollback NCM delete %d for %016llx failed 0x%x\n",
+                                i, (unsigned long long)title_id, drc);
+                        ok = false;
+                    }
+                }
+            }
+            ncmContentStorageClose(&cs);
+        } else {
+            nupLogf("[home] rollback open NCM storage %016llx failed 0x%x\n",
+                    (unsigned long long)title_id, rc);
+            ok = false;
+        }
+    }
+
+    ncmExit();
+    return ok;
+}
+
 // --- Public API ---
 
 bool homeForwarderIsInstalled(FsFileSystem* sd, u64 title_id) {
@@ -533,7 +904,7 @@ static bool read_game_npdm(FsFileSystem* sd, const NupEntry* entry, u8** out_buf
     if (entry->is_nup) {
         NupFileInfo exefs[NUP_MAX_EXEFS_FILES];
         u32 cnt = 0;
-        if (!nupProbe(sd, entry->path, NULL, exefs, &cnt))
+        if (!nupProbe(sd, entry->path, NULL, exefs, &cnt) || cnt > NUP_MAX_EXEFS_FILES)
             return false;
         NupArchive nup = {};
         if (R_FAILED(nupOpenFull(&nup, sd, entry->path)))
@@ -560,7 +931,8 @@ static bool read_game_npdm(FsFileSystem* sd, const NupEntry* entry, u8** out_buf
     static const char* const sufs[2] = { "/game/exefs/main.npdm", "/exefs/main.npdm" };
     for (int i = 0; i < 2; i++) {
         char p[FS_MAX_PATH];
-        snprintf(p, sizeof(p), "%s%s", entry->path, sufs[i]);
+        if (!join_sd_path(p, sizeof(p), entry->path, sufs[i]))
+            continue;
         if (sd_read_file_alloc(sd, p, out_buf, out_sz, 0x4000) &&
             *out_sz >= 0x80 && memcmp(*out_buf, "META", 4) == 0)
             return true;
@@ -872,9 +1244,12 @@ static bool convert_image_to_switch_icon(const u8* data, size_t sz, u8** out_jpg
 
 static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry,
                                          u8** out_nacp, size_t* out_nacp_sz,
-                                         u8** out_icon, size_t* out_icon_sz) {
+                                         u8** out_icon, size_t* out_icon_sz,
+                                         bool* out_built_nacp, bool* out_built_icon) {
     *out_nacp = NULL; *out_nacp_sz = 0;
     *out_icon = NULL; *out_icon_sz = 0;
+    if (out_built_nacp) *out_built_nacp = false;
+    if (out_built_icon) *out_built_icon = false;
 
     if (!entry->is_nup) {
         static const char* const nacp_sufs[] = {
@@ -882,7 +1257,8 @@ static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry
         };
         for (size_t i = 0; i < sizeof(nacp_sufs) / sizeof(nacp_sufs[0]); i++) {
             char p[FS_MAX_PATH];
-            snprintf(p, sizeof(p), "%s%s", entry->path, nacp_sufs[i]);
+            if (!join_sd_path(p, sizeof(p), entry->path, nacp_sufs[i]))
+                continue;
             if (sd_read_file_alloc(sd, p, out_nacp, out_nacp_sz, 0x4000) && *out_nacp_sz == 0x4000)
                 break;
             free(*out_nacp); *out_nacp = NULL; *out_nacp_sz = 0;
@@ -897,7 +1273,8 @@ static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry
         };
         for (size_t i = 0; i < sizeof(icon_sufs) / sizeof(icon_sufs[0]); i++) {
             char p[FS_MAX_PATH];
-            snprintf(p, sizeof(p), "%s%s", entry->path, icon_sufs[i]);
+            if (!join_sd_path(p, sizeof(p), entry->path, icon_sufs[i]))
+                continue;
             u8* raw = NULL;
             size_t raw_sz = 0;
             if (!sd_read_file_alloc(sd, p, &raw, &raw_sz, 4 * 1024 * 1024))
@@ -921,8 +1298,9 @@ static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry
         NacpStruct* n = (NacpStruct*)calloc(1, sizeof(NacpStruct));
         if (n) {
             NacpLanguageEntry* langs = (NacpLanguageEntry*)n;
+            const int label_len = (int)strnlen(entry->label, sizeof(entry->label));
             for (int l = 0; l < 16; l++) {
-                snprintf(langs[l].name, sizeof(langs[l].name), "%s", entry->label);
+                snprintf(langs[l].name, sizeof(langs[l].name), "%.*s", label_len, entry->label);
                 snprintf(langs[l].author, sizeof(langs[l].author), "nup-loader");
             }
             n->startup_user_account = 1;
@@ -936,12 +1314,7 @@ static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry
             n->logo_type = 2; // Nintendo
             *out_nacp = (u8*)n;
             *out_nacp_sz = sizeof(NacpStruct);
-            // Auto-create missing control.nacp in RAW dump folder for future launches/HBMenu
-            if (!entry->is_nup) {
-                char p[FS_MAX_PATH];
-                snprintf(p, sizeof(p), "%s/control.nacp", entry->path);
-                sd_write_file(sd, p, *out_nacp, *out_nacp_sz);
-            }
+            if (out_built_nacp) *out_built_nacp = true;
         }
     } else {
         // Clear BCAT fields so offline launch never blocks
@@ -957,11 +1330,7 @@ static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry
         if (*out_icon) {
             memcpy(*out_icon, k_fallback_icon_jpg, sizeof(k_fallback_icon_jpg));
             *out_icon_sz = sizeof(k_fallback_icon_jpg);
-            if (!entry->is_nup) {
-                char p[FS_MAX_PATH];
-                snprintf(p, sizeof(p), "%s/icon.jpg", entry->path);
-                sd_write_file(sd, p, *out_icon, *out_icon_sz);
-            }
+            if (out_built_icon) *out_built_icon = true;
         }
     }
 }
@@ -980,6 +1349,20 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     if (!sd || !entry || !entry->title_id || !entry->path[0]) {
         set_msg(out_msg, out_msg_sz, "HOME install: invalid entry");
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+
+    const size_t path_len = strnlen(entry->path, sizeof(entry->path));
+    if (path_len >= sizeof(entry->path) || path_len >= FS_MAX_PATH ||
+        entry->path[0] != '/' ||
+        memchr(entry->path, '\r', path_len) != NULL ||
+        memchr(entry->path, '\n', path_len) != NULL) {
+        set_msg(out_msg, out_msg_sz, "HOME install: invalid game path");
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+
+    if (homeForwarderIsInstalled(sd, entry->title_id)) {
+        set_msg(out_msg, out_msg_sz, "HOME install: already installed (remove first)");
+        return MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
     }
 
     u8 header_key[32] = {};
@@ -1020,7 +1403,9 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
 
     u8 *nacp = NULL, *icon = NULL;
     size_t nacp_sz = 0, icon_sz = 0;
-    load_or_build_control_assets(sd, entry, &nacp, &nacp_sz, &icon, &icon_sz);
+    bool built_nacp = false, built_icon = false;
+    load_or_build_control_assets(sd, entry, &nacp, &nacp_sz, &icon, &icon_sz,
+                                 &built_nacp, &built_icon);
 
     u8 *prog_pfs0 = NULL, *ctrl_romfs = NULL, *meta_pfs0 = NULL;
     size_t prog_pfs0_sz = 0, ctrl_romfs_sz = 0, meta_pfs0_sz = 0;
@@ -1126,17 +1511,139 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         goto cleanup;
     }
 
-    rc = ncm_install_nca(&cs, prog_sha, prog_nca, prog_nca_sz);
-    if (R_SUCCEEDED(rc)) rc = ncm_install_nca(&cs, ctrl_sha, ctrl_nca, ctrl_nca_sz);
-    if (R_SUCCEEDED(rc)) rc = ncm_install_nca(&cs, meta_sha, meta_nca, meta_nca_sz);
-
     NcmContentMetaKey mkey = {};
     mkey.id = entry->title_id;
     mkey.version = 0;
     mkey.type = NcmContentMetaType_Application;
     mkey.install_type = NcmContentInstallType_Full;
 
+    bool ncm_collision = false;
+    {
+        bool has_meta = false;
+        Result hrc = ncmContentMetaDatabaseHas(&db, &has_meta, &mkey);
+        if (R_FAILED(hrc) || has_meta) {
+            nupLogf("[home] NCM meta check %016llx: has=%d rc=0x%x\n",
+                    (unsigned long long)entry->title_id, (int)has_meta, hrc);
+            rc = R_FAILED(hrc) ? hrc : MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+            ncm_collision = true;
+        }
+        const u8* check_cids[3] = { prog_sha, ctrl_sha, meta_sha };
+        for (int i = 0; i < 3 && !ncm_collision; i++) {
+            NcmContentId cid = {};
+            memcpy(&cid, check_cids[i], 16);
+            bool has_cid = false;
+            hrc = ncmContentStorageHas(&cs, &has_cid, &cid);
+            if (R_FAILED(hrc) || has_cid) {
+                nupLogf("[home] NCM content %d check %016llx: has=%d rc=0x%x\n",
+                        i, (unsigned long long)entry->title_id, (int)has_cid, hrc);
+                rc = R_FAILED(hrc) ? hrc : MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized);
+                ncm_collision = true;
+            }
+        }
+    }
+    if (ncm_collision) {
+        ncmContentMetaDatabaseClose(&db);
+        ncmContentStorageClose(&cs);
+        ncmExit();
+        set_msg(out_msg, out_msg_sz, "HOME install: title or content already exists in NCM (0x%x)", rc);
+        goto cleanup;
+    }
+
+    char tpath[96], ipath[96], ipath_bak[96], ipath_tmp[96], tpath_tmp[96];
+    snprintf(tpath, sizeof(tpath), "/kaihen/home/%016llx.txt", (unsigned long long)entry->title_id);
+    snprintf(ipath, sizeof(ipath), "/kaihen/home/%016llx.ids", (unsigned long long)entry->title_id);
+    snprintf(ipath_bak, sizeof(ipath_bak), "/kaihen/home/%016llx.ids.bak", (unsigned long long)entry->title_id);
+    snprintf(ipath_tmp, sizeof(ipath_tmp), "/kaihen/home/%016llx.ids.tmp", (unsigned long long)entry->title_id);
+    snprintf(tpath_tmp, sizeof(tpath_tmp), "/kaihen/home/%016llx.txt.tmp", (unsigned long long)entry->title_id);
+    {
+        u32 tet = 0, iet = 0, bet = 0, itet = 0, ttet = 0;
+        const Result trc = nupRawFsGetEntryType(sd, tpath, &tet);
+        const Result irc = nupRawFsGetEntryType(sd, ipath, &iet);
+        const Result brc = nupRawFsGetEntryType(sd, ipath_bak, &bet);
+        const Result itrc = nupRawFsGetEntryType(sd, ipath_tmp, &itet);
+        const Result ttrc = nupRawFsGetEntryType(sd, tpath_tmp, &ttet);
+        if (!sd_is_path_not_found(brc)) {
+            nupLogf("[home] leftover/unreadable backup %s (rc=0x%x)\n", ipath_bak, brc);
+            ncmContentMetaDatabaseClose(&db);
+            ncmContentStorageClose(&cs);
+            ncmExit();
+            set_msg(out_msg, out_msg_sz,
+                    "HOME install: leftover %016llx.ids.bak on SD (restore or remove it first)",
+                    (unsigned long long)entry->title_id);
+            rc = R_SUCCEEDED(brc)
+                     ? MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized)
+                     : MAKERESULT(Module_Libnx, LibnxError_IoError);
+            goto cleanup;
+        }
+        if (!sd_is_path_not_found(itrc) || !sd_is_path_not_found(ttrc)) {
+            nupLogf("[home] leftover/unreadable temp markers for %016llx: ids.tmp=0x%x txt.tmp=0x%x\n",
+                    (unsigned long long)entry->title_id, itrc, ttrc);
+            ncmContentMetaDatabaseClose(&db);
+            ncmContentStorageClose(&cs);
+            ncmExit();
+            set_msg(out_msg, out_msg_sz,
+                    "HOME install: leftover %016llx marker .tmp on SD (remove it first)",
+                    (unsigned long long)entry->title_id);
+            rc = (R_SUCCEEDED(itrc) || R_SUCCEEDED(ttrc))
+                     ? MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized)
+                     : MAKERESULT(Module_Libnx, LibnxError_IoError);
+            goto cleanup;
+        }
+        const bool ids_ok = sd_is_path_not_found(irc) ||
+                            (R_SUCCEEDED(irc) && iet == FsDirEntryType_File);
+        if (!sd_is_path_not_found(trc) || !ids_ok) {
+            nupLogf("[home] existing/unreadable markers for %016llx: txt=0x%x ids=0x%x\n",
+                    (unsigned long long)entry->title_id, trc, irc);
+            ncmContentMetaDatabaseClose(&db);
+            ncmContentStorageClose(&cs);
+            ncmExit();
+            set_msg(out_msg, out_msg_sz, "HOME install: SD markers already exist or unreadable");
+            rc = (R_SUCCEEDED(trc) || R_SUCCEEDED(irc))
+                     ? MAKERESULT(Module_Libnx, LibnxError_AlreadyInitialized)
+                     : MAKERESULT(Module_Libnx, LibnxError_IoError);
+            goto cleanup;
+        }
+    }
+    nupRawFsCreateDir(sd, "/kaihen");
+    nupRawFsCreateDir(sd, "/kaihen/home");
+    HomeIdsRecord ids = {};
+    ids.meta_key = mkey;
+    memcpy(ids.prog_id, prog_sha, 16);
+    memcpy(ids.ctrl_id, ctrl_sha, 16);
+    memcpy(ids.meta_id, meta_sha, 16);
+    ids.storage_id = (u8)target_storage;
+    bool ids_had_bak = false;
+    bool marker_rb_incomplete = false;
+    if (!write_sd_markers(sd, ipath, &ids, sizeof(ids), tpath, entry->path, path_len,
+                          &ids_had_bak, &marker_rb_incomplete)) {
+        ncmContentMetaDatabaseClose(&db);
+        ncmContentStorageClose(&cs);
+        ncmExit();
+        if (marker_rb_incomplete)
+            set_msg(out_msg, out_msg_sz,
+                    "HOME install: SD markers failed (rollback incomplete; check /kaihen/home/%016llx.*)",
+                    (unsigned long long)entry->title_id);
+        else
+            set_msg(out_msg, out_msg_sz, "HOME install: failed to write SD markers");
+        rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+        goto cleanup;
+    }
+
+    bool installed_cids[3] = { false, false, false };
+    bool db_touched = false;
+    bool ph_cleanup_failed = false;
+    rc = ncm_install_nca(&cs, prog_sha, prog_nca, prog_nca_sz, &ph_cleanup_failed);
     if (R_SUCCEEDED(rc)) {
+        installed_cids[0] = true;
+        rc = ncm_install_nca(&cs, ctrl_sha, ctrl_nca, ctrl_nca_sz, &ph_cleanup_failed);
+    }
+    if (R_SUCCEEDED(rc)) {
+        installed_cids[1] = true;
+        rc = ncm_install_nca(&cs, meta_sha, meta_nca, meta_nca_sz, &ph_cleanup_failed);
+    }
+
+    if (R_SUCCEEDED(rc)) {
+        installed_cids[2] = true;
         // NCM database record: NcmContentMetaHeader (8) + AppExtHdr (16) + 3 * NcmContentInfo (24) = 96 bytes
         const bool is_s2 = ((entry->title_id >> 56) == 0x04u);
         u8 dbrec[8 + 16 + 3 * 24] = {};
@@ -1160,6 +1667,7 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         if (is_s2) dbrec[72 + 21] = 1;
         dbrec[72 + 22] = NcmContentType_Control;
 
+        db_touched = true;
         rc = ncmContentMetaDatabaseSet(&db, &mkey, dbrec, sizeof(dbrec));
         if (R_SUCCEEDED(rc))
             rc = ncmContentMetaDatabaseCommit(&db);
@@ -1169,7 +1677,18 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     ncmExit();
 
     if (R_FAILED(rc)) {
-        set_msg(out_msg, out_msg_sz, "HOME install: NCM register failed 0x%x", rc);
+        const bool ncm_rolled_back = rollback_ncm_registration(
+            entry->title_id, target_storage, &mkey, prog_sha, ctrl_sha, meta_sha,
+            db_touched, installed_cids);
+        const bool markers_removed = ncm_rolled_back &&
+                                     remove_sd_markers(sd, tpath, ipath, ipath_bak, ids_had_bak);
+        set_msg(out_msg, out_msg_sz,
+                !ncm_rolled_back
+                    ? "HOME install: NCM register failed 0x%x (use Remove to clean up)"
+                    : ((markers_removed && !ph_cleanup_failed)
+                           ? "HOME install: NCM register failed 0x%x"
+                           : "HOME install: NCM register failed 0x%x (cleanup incomplete)"),
+                rc);
         goto cleanup;
     }
 
@@ -1194,8 +1713,26 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         nsExit();
     }
     if (R_FAILED(rc)) {
-        set_msg(out_msg, out_msg_sz, "HOME install: NS PushApplicationRecord failed 0x%x", rc);
+        const bool rolled_back = rollback_ncm_registration(
+            entry->title_id, target_storage, &mkey, prog_sha, ctrl_sha, meta_sha,
+            db_touched, installed_cids);
+        const bool markers_removed = rolled_back &&
+                                     remove_sd_markers(sd, tpath, ipath, ipath_bak, ids_had_bak);
+        set_msg(out_msg, out_msg_sz,
+                !rolled_back
+                    ? "HOME install: NS PushApplicationRecord failed 0x%x (use Remove to clean up)"
+                    : (markers_removed
+                           ? "HOME install: NS PushApplicationRecord failed 0x%x"
+                           : "HOME install: NS PushApplicationRecord failed 0x%x (marker cleanup failed)"),
+                rc);
         goto cleanup;
+    }
+
+    if (ids_had_bak) {
+        sd_delete_if_present(sd, ipath_bak);
+        const Result crc = nupRawFsCommit(sd);
+        if (R_FAILED(crc))
+            nupLogf("[home] cleanup commit failed for %s (rc=0x%x)\n", ipath_bak, crc);
     }
 
     Result avm_rc = avmInitialize();
@@ -1211,24 +1748,25 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
             target_storage == NcmStorageId_SdCard ? "SD" : "Internal",
             ctl_rc, avm_rc, code_rc, (unsigned)code_hd);
 
-    // Record /kaihen/home/<tid>.txt (game path) and .ids (for clean uninstall)
-    nupRawFsCreateDir(sd, "/kaihen");
-    nupRawFsCreateDir(sd, "/kaihen/home");
-    char tpath[96], ipath[96];
-    snprintf(tpath, sizeof(tpath), "/kaihen/home/%016llx.txt", (unsigned long long)entry->title_id);
-    snprintf(ipath, sizeof(ipath), "/kaihen/home/%016llx.ids", (unsigned long long)entry->title_id);
-    HomeIdsRecord ids = {};
-    ids.meta_key = mkey;
-    memcpy(ids.prog_id, prog_sha, 16);
-    memcpy(ids.ctrl_id, ctrl_sha, 16);
-    memcpy(ids.meta_id, meta_sha, 16);
-    ids.storage_id = (u8)target_storage;
-    sd_write_file(sd, tpath, entry->path, strlen(entry->path));
-    sd_write_file(sd, ipath, &ids, sizeof(ids));
+    if (!entry->is_nup) {
+        if (built_nacp) {
+            char p[FS_MAX_PATH];
+            if (!join_sd_path(p, sizeof(p), entry->path, "/control.nacp") ||
+                !sd_write_file(sd, p, nacp, nacp_sz))
+                nupLogf("[home] skipped writing auto-generated control.nacp\n");
+        }
+        if (built_icon) {
+            char p[FS_MAX_PATH];
+            if (!join_sd_path(p, sizeof(p), entry->path, "/icon.jpg") ||
+                !sd_write_file(sd, p, icon, icon_sz))
+                nupLogf("[home] skipped writing auto-generated icon.jpg\n");
+        }
+    }
 
-    set_msg(out_msg, out_msg_sz, "HOME (%s ctl=%x code=%x hd=%u): %s",
+    set_msg(out_msg, out_msg_sz, "HOME (%s ctl=%x code=%x hd=%u): %.*s",
             target_storage == NcmStorageId_SdCard ? "SD" : "Int",
-            ctl_rc, code_rc, (unsigned)code_hd, entry->label);
+            ctl_rc, code_rc, (unsigned)code_hd,
+            (int)strnlen(entry->label, sizeof(entry->label)), entry->label);
     rc = 0;
 
 cleanup:
