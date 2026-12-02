@@ -1045,6 +1045,11 @@ static bool handle_vobj_ipc(VirtualObj* obj, u8* m, ParsedIpc* req) {
         write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
         return true;
     }
+    // A domain close carries no payload (raw_in stays NULL); only the stand-in handles it.
+    if (!req->raw_in && obj->kind != VOBJ_STANDIN) {
+        write_cmif_reply(m, dom, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+        return true;
+    }
     if (obj->kind == VOBJ_STORAGE) {
         if (req->cmd == 0) { // Read(s64 offset, u64 size) -> B-buf
             const u64 offset = rd64(req->raw_in + 0);
@@ -2565,8 +2570,10 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
 
         // Snapshot incoming IPC buffer onto private 64 KiB stack so logging / SD IPC
         // (which use armGetTls()) can never clobber the parsed request.
-        u8 req_buf[0x100];
-        memcpy(req_buf, m, sizeof(req_buf));
+        // The zeroed tail keeps the handlers' fixed-size raw_in reads inside req_buf when
+        // the CMIF header sits at the end of the 0x100-byte message (raw_in_bytes == 0).
+        u8 req_buf[0x100 + 0x20] = {0};
+        memcpy(req_buf, m, 0x100);
 
         // 1. Standalone virtual handle (non-domain VOBJ_* or VOBJ_STANDIN)
         if (is_vhandle(h)) {
@@ -2632,7 +2639,7 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
 
         if (!handled) {
             // Restore original request bytes in case a handler logged before declining
-            memcpy(m, req_buf, sizeof(req_buf));
+            memcpy(m, req_buf, 0x100);
             return 0;
         }
         return 1;
