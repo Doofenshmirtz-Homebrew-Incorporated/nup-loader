@@ -1975,7 +1975,16 @@ static bool handle_fsp_srv_ipc(u64* regs, Handle h, TrackedSession* sess, u8* m,
 
     // Only the domain root object is the IFileSystemProxy. Requests to other real
     // objects (IFileSystem, IFile, ...) reuse the same command IDs and must pass through.
-    if (req.is_domain && sess->is_domain && sess->domain_root && req.domain_obj != sess->domain_root)
+    // Without a known root (session not seen converting, or no object id in the reply)
+    // the proxy cannot be told apart from those objects: refuse instead of guessing.
+    if (req.is_domain && (!sess->is_domain || !sess->domain_root)) {
+        nupLogf("[svc-fs] domain request obj=%u cmd %u refused: domain root unknown\n",
+                req.domain_obj, req.cmd);
+        write_cmif_reply(m, true, FS_RC_INVALID_ARG, NULL, 0, 0, INVALID_HANDLE, INVALID_HANDLE);
+        regs[0] = 0;
+        return true;
+    }
+    if (req.is_domain && req.domain_obj != sess->domain_root)
         return false;
 
     const bool dom = req.is_domain;
