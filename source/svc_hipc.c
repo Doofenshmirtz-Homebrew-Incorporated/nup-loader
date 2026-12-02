@@ -1480,10 +1480,12 @@ static bool is_core_service(const char* name) {
 // The proxy looks services up with FS's registration, so anything not listed
 // here stays denied (or gets a stand-in) instead of escaping the donor's ACL.
 // Exact names only; core services are never proxied.
+// The target's SAC comes from its main.npdm on the SD card: a wildcard entry
+// ("*", "pm:*") would open every matching service to the proxy, so only
+// exact names count.
 static bool sac_pattern_matches(const char* pattern, const char* name) {
-    const size_t plen = strlen(pattern);
-    if (plen > 0 && pattern[plen - 1] == '*')
-        return strncmp(pattern, name, plen - 1) == 0;
+    if (!pattern[0] || strchr(pattern, '*'))
+        return false;
     return strcmp(pattern, name) == 0;
 }
 
