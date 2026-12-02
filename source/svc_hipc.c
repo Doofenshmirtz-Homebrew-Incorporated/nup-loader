@@ -2499,10 +2499,15 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
     }
 
     case 0x18: { // svcWaitSynchronization(out_idx: w1, handles: x1, num: w2, timeout: x3)
-        const Handle* in_h = (const Handle*)(uintptr_t)regs[1];
         const s32 cnt = (s32)regs[2];
-        if (!in_h || cnt <= 0 || cnt > 64)
+        if (!regs[1] || cnt <= 0 || cnt > 64)
             return 0;
+        // The handle array is a guest pointer: leave an unreadable one to the kernel, and
+        // filter and remap from a single copy of it when virtual handles are present.
+        if (!ipc_range_accessible(regs[1], (u64)cnt * sizeof(Handle), Perm_R))
+            return 0;
+        Handle in_h[64];
+        memcpy(in_h, (const void*)(uintptr_t)regs[1], (size_t)cnt * sizeof(Handle));
         bool has_virt = false;
         for (s32 i = 0; i < cnt; i++) {
             if (is_vhandle(in_h[i])) { has_virt = true; break; }
