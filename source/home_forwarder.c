@@ -141,14 +141,25 @@ typedef struct {
 } PfsFile;
 
 static bool build_pfs0(const PfsFile* files, u32 count, u8** out_buf, size_t* out_sz) {
+    if (!out_buf || !out_sz || (count && !files)) return false;
+    *out_buf = NULL;
+    *out_sz = 0;
+
     size_t str_sz = 0;
     size_t data_sz = 0;
     for (u32 i = 0; i < count; i++) {
-        str_sz += strlen(files[i].name) + 1;
+        if (!files[i].name || (files[i].size && !files[i].data)) return false;
+        const size_t nlen = strlen(files[i].name) + 1;
+        if (nlen > SIZE_MAX - str_sz || files[i].size > SIZE_MAX - data_sz) return false;
+        str_sz += nlen;
         data_sz += files[i].size;
     }
+    if (str_sz > SIZE_MAX - 0x1F) return false;
     const size_t str_aligned = (size_t)align_up(str_sz, 0x20);
+    if (str_aligned > UINT32_MAX || str_aligned > SIZE_MAX - 16 ||
+        (size_t)count > (SIZE_MAX - 16 - str_aligned) / 24) return false;
     const size_t hdr_sz = 16 + (size_t)count * 24 + str_aligned;
+    if (data_sz > SIZE_MAX - hdr_sz) return false;
     const size_t total = hdr_sz + data_sz;
     u8* buf = (u8*)calloc(1, total);
     if (!buf) return false;
@@ -162,12 +173,13 @@ static bool build_pfs0(const PfsFile* files, u32 count, u8** out_buf, size_t* ou
     u8* strs = ents + (size_t)count * 24;
     u8* body = buf + hdr_sz;
     for (u32 i = 0; i < count; i++) {
-        wr64(ents + i * 24 + 0, data_off);
-        wr64(ents + i * 24 + 8, files[i].size);
-        wr32(ents + i * 24 + 16, (u32)str_off);
+        wr64(ents + (size_t)i * 24 + 0, data_off);
+        wr64(ents + (size_t)i * 24 + 8, files[i].size);
+        wr32(ents + (size_t)i * 24 + 16, (u32)str_off);
         const size_t nlen = strlen(files[i].name) + 1;
         memcpy(strs + str_off, files[i].name, nlen);
-        memcpy(body + data_off, files[i].data, files[i].size);
+        if (files[i].size)
+            memcpy(body + data_off, files[i].data, files[i].size);
         str_off += nlen;
         data_off += files[i].size;
     }
