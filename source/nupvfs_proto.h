@@ -30,7 +30,9 @@
 #endif
 
 // Must match HenNextPackagePath in kaihen/protocol.h
-#define HEN_NEXT_PACKAGE_PATH_SIZE 128u
+#ifndef HEN_NEXT_PACKAGE_PATH_SIZE
+#define HEN_NEXT_PACKAGE_PATH_SIZE 128
+#endif
 
 typedef struct {
     u8 auto_arm;                              /* 1 = auto-arm next launch without holding R */

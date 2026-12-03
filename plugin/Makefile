@@ -24,8 +24,8 @@ LIBS     := -lkaihen_plugin -lounce_core
 LIBDIRS  := $(PORTLIBS_SW2) $(PORTLIBS) $(LIBNX)
 LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
-SRCS     := $(CURDIR)/source/main.c $(CURDIR)/../source/vfs_romfs.c
-OBJS     := $(BUILD)/main.o $(BUILD)/vfs_romfs.o
+SRCS     := $(CURDIR)/source/main.c $(CURDIR)/source/sig.c $(CURDIR)/../source/vfs_romfs.c
+OBJS     := $(BUILD)/main.o $(BUILD)/sig.o $(BUILD)/vfs_romfs.o
 
 .PHONY: all clean
 
@@ -34,8 +34,12 @@ all: $(TARGET).nso
 $(BUILD):
 	@mkdir -p $(BUILD)
 
-$(BUILD)/main.o: $(CURDIR)/source/main.c $(CURDIR)/../source/nupvfs_proto.h $(CURDIR)/../source/vfs_romfs.h | $(BUILD)
+$(BUILD)/main.o: $(CURDIR)/source/main.c $(CURDIR)/source/sig.h $(CURDIR)/../source/nupvfs_proto.h $(CURDIR)/../source/vfs_romfs.h | $(BUILD)
 	@echo "[CC] plugin/source/main.c"
+	@$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/sig.o: $(CURDIR)/source/sig.c $(CURDIR)/source/sig.h | $(BUILD)
+	@echo "[CC] plugin/source/sig.c"
 	@$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/vfs_romfs.o: $(CURDIR)/../source/vfs_romfs.c $(CURDIR)/../source/vfs_romfs.h $(CURDIR)/../source/nup.h | $(BUILD)

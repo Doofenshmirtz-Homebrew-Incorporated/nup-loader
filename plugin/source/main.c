@@ -20,7 +20,6 @@
 #include <switch.h>
 #include <kaihen.h>
 #include <kaihen/plugin.h>
-#include <kaihen.h>
 #include <kaihen/patch.h>
 #include <kaihen/plugin_settings.h>
 
@@ -97,39 +96,71 @@ static KaihenPluginSetting g_settings[] = {
 
 // --- FS NCA Header1/Header2 Signature Patch (in-RAM only, reversible via ro:dmnt) ---
 
+#include "sig.h"
+
+#define SIG_MAX_PATCHES 48
 static Service g_ro_dmnt = {};
-static OuncehenCodePatch g_sig_patch1 = {};
-static OuncehenCodePatch g_sig_patch2 = {};
+static Handle g_sig_fs_proc = INVALID_HANDLE;
+static OuncehenCodePatch g_sig_patches[SIG_MAX_PATCHES] = {};
+static Sig g_sig = {};
+static bool g_sig_located = false;
 static bool g_sigpatch_active = false;
 static Result open_hen_from_plugin(Service* out_hen);
 
+static int sig_ro_read(void* ctx, uint64_t address, void* out, size_t size) {
+    (void)ctx;
+    return (int)ouncehenReadFsCode(&g_ro_dmnt, g_sig_fs_proc, address, out, size);
+}
+
+static int sig_ro_install(void* ctx, uint64_t address, const void* expected,
+                          const void* replacement, size_t size, bool staging, int* id) {
+    (void)ctx;
+    *id = -1;
+    int slot = -1;
+    for (int i = 0; i < SIG_MAX_PATCHES && slot < 0; i++)
+        if (!g_sig_patches[i].active) slot = i;
+    if (slot < 0) return (int)MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    OuncehenCodePatch* p = &g_sig_patches[slot];
+    memset(p, 0, sizeof(*p));
+    Result rc = staging
+        ? ouncehenInstallFsStagingPatch(&g_ro_dmnt, g_sig_fs_proc, address, expected, replacement, size, p)
+        : ouncehenInstallFsCodePatch(&g_ro_dmnt, g_sig_fs_proc, address, expected, replacement, size, p);
+    if (p->active) *id = slot;
+    return (int)rc;
+}
+
+static int sig_ro_remove(void* ctx, int id) {
+    (void)ctx;
+    if (id < 0 || id >= SIG_MAX_PATCHES || !g_sig_patches[id].active)
+        return 0;
+    return (int)ouncehenRemoveFsCodePatch(&g_ro_dmnt, &g_sig_patches[id]);
+}
+
+static const SigOps g_sig_ops = { NULL, sig_ro_read, sig_ro_install, sig_ro_remove };
+
 static void sigpatch_remove(void) {
     if (serviceIsActive(&g_ro_dmnt)) {
-        if (g_sig_patch1.active)
-            ouncehenRemoveFsCodePatch(&g_ro_dmnt, &g_sig_patch1);
-        if (g_sig_patch2.active)
-            ouncehenRemoveFsCodePatch(&g_ro_dmnt, &g_sig_patch2);
+        if (g_sig_located)
+            sig_set(&g_sig, &g_sig_ops, 0);
+        for (int i = 0; i < SIG_MAX_PATCHES; i++) {
+            if (g_sig_patches[i].active)
+                ouncehenRemoveFsCodePatch(&g_ro_dmnt, &g_sig_patches[i]);
+        }
         serviceClose(&g_ro_dmnt);
     }
-    memset(&g_sig_patch1, 0, sizeof(g_sig_patch1));
-    memset(&g_sig_patch2, 0, sizeof(g_sig_patch2));
+    if (g_sig_fs_proc != INVALID_HANDLE) {
+        svcCloseHandle(g_sig_fs_proc);
+        g_sig_fs_proc = INVALID_HANDLE;
+    }
+    memset(g_sig_patches, 0, sizeof(g_sig_patches));
+    memset(&g_sig, 0, sizeof(g_sig));
+    g_sig_located = false;
     g_sigpatch_active = false;
 }
 
 static bool sigpatch_apply(void) {
     if (g_sigpatch_active)
         return true;
-
-    // 23.0.1 FS NCA Header1 & Header2 verification branches (patched to NOP 0xD503201F)
-    static const u8 k_pat1[16] = {
-        0xa0, 0x02, 0x00, 0x36, 0xe8, 0xfb, 0x45, 0xb9,
-        0x1f, 0x05, 0x00, 0x71, 0x41, 0x25, 0x00, 0x54
-    };
-    static const u8 k_pat2[16] = {
-        0xfa, 0x34, 0x00, 0x36, 0xe0, 0x03, 0x11, 0x91,
-        0x02, 0x25, 0x80, 0x52, 0xe1, 0x03, 0x1f, 0x2a
-    };
-    static const u8 k_nop[4] = { 0x1f, 0x20, 0x03, 0xd5 };
 
     Service hen = {};
     Handle fs_proc = INVALID_HANDLE;
@@ -155,12 +186,13 @@ static bool sigpatch_apply(void) {
         svcCloseHandle(fs_proc);
         return false;
     }
+    g_sig_fs_proc = fs_proc;
 
     u64 text_base = 0, text_size = 0;
     u64 cursor = 0;
     for (u32 step = 0; step < 512; step++) {
         MemoryInfo mi = {};
-        if (R_FAILED(ouncehenQueryFsMemory(&g_ro_dmnt, fs_proc, cursor, &mi)) || !mi.size)
+        if (R_FAILED(ouncehenQueryFsMemory(&g_ro_dmnt, g_sig_fs_proc, cursor, &mi)) || !mi.size)
             break;
         if (mi.type == MemType_CodeStatic && (mi.perm & Perm_X) && mi.size >= 0x100000ull) {
             text_base = mi.addr;
@@ -177,60 +209,31 @@ static bool sigpatch_apply(void) {
 
     if (!text_base || !text_size) {
         nupLogf("[sigpatch] FS .text region not found\n");
-        svcCloseHandle(fs_proc);
         sigpatch_remove();
         return false;
     }
 
-    const size_t chunk_sz = 0x10000;
-    u8* buf = (u8*)malloc(chunk_sz + 16);
-    if (!buf) {
-        svcCloseHandle(fs_proc);
+    int s_rc = sig_locate(&g_sig, &g_sig_ops, text_base, text_size);
+    if (s_rc != 0) {
+        nupLogf("[sigpatch] sig_locate failed: 0x%x (%s)\n", (unsigned)s_rc, g_sig.why);
         sigpatch_remove();
         return false;
     }
+    g_sig_located = true;
 
-    u64 addr1 = 0, addr2 = 0;
-    for (u64 off = 0; off < text_size && (!addr1 || !addr2); off += chunk_sz) {
-        const u64 rem = text_size - off;
-        const size_t n = rem > chunk_sz + 16 ? chunk_sz + 16 : (size_t)rem;
-        if (n < 16) break;
-        if (R_FAILED(ouncehenReadFsCode(&g_ro_dmnt, fs_proc, text_base + off, buf, n)))
-            continue;
-        for (size_t i = 0; i + 16 <= n; i += 4) {
-            if (!addr1 && memcmp(buf + i, k_pat1, 16) == 0)
-                addr1 = text_base + off + i;
-            if (!addr2 && memcmp(buf + i, k_pat2, 16) == 0)
-                addr2 = text_base + off + i;
+    s_rc = sig_set(&g_sig, &g_sig_ops, g_sig.found);
+    if (s_rc != 0) {
+        nupLogf("[sigpatch] sig_set failed: 0x%x (%s) found=0x%x on=0x%x\n",
+                (unsigned)s_rc, g_sig.why, (unsigned)g_sig.found, (unsigned)g_sig.on);
+        if ((g_sig.on & (SIG_HDR1 | SIG_HDR2)) != (SIG_HDR1 | SIG_HDR2)) {
+            sigpatch_remove();
+            return false;
         }
-    }
-    free(buf);
-
-    if (!addr1 || !addr2) {
-        nupLogf("[sigpatch] patterns not found in FS .text @ 0x%llx (sz=0x%llx h1=0x%llx h2=0x%llx)\n",
-                (unsigned long long)text_base, (unsigned long long)text_size,
-                (unsigned long long)addr1, (unsigned long long)addr2);
-        svcCloseHandle(fs_proc);
-        sigpatch_remove();
-        return false;
-    }
-
-    Result rc1 = ouncehenInstallFsCodePatch(&g_ro_dmnt, fs_proc, addr1, k_pat1, k_nop, 4, &g_sig_patch1);
-    Result rc2 = R_SUCCEEDED(rc1)
-        ? ouncehenInstallFsCodePatch(&g_ro_dmnt, fs_proc, addr2, k_pat2, k_nop, 4, &g_sig_patch2)
-        : rc1;
-    svcCloseHandle(fs_proc);
-
-    if (R_FAILED(rc1) || R_FAILED(rc2)) {
-        nupLogf("[sigpatch] patch install failed: rc1=0x%x rc2=0x%x\n", rc1, rc2);
-        sigpatch_remove();
-        return false;
     }
 
     g_sigpatch_active = true;
-    nupLogf("[sigpatch] ACTIVE: Sig.Header1=+0x%llx Sig.Header2=+0x%llx\n",
-            (unsigned long long)(addr1 - text_base),
-            (unsigned long long)(addr2 - text_base));
+    nupLogf("[sigpatch] ACTIVE: found=0x%x on=0x%x (HDR1/2+SAVE+CODEINFO+READER)\n",
+            (unsigned)g_sig.found, (unsigned)g_sig.on);
     return true;
 }
 

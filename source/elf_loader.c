@@ -2071,7 +2071,7 @@ static Result roPatchClientText(u64 address, const void* expected,
                            .buffers = {{expected, size}, {replacement, size}},
                            .in_send_pid = true);
     if (R_SUCCEEDED(rc))
-        armICacheInvalidate((const void*)(uintptr_t)address, size);
+        armICacheInvalidate((void*)(uintptr_t)address, size);
     return rc;
 }
 
