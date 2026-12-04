@@ -2150,23 +2150,25 @@ static void rebase_cross_module_refs(ModuleSet* set) {
     // outside the module is a pointer into main at the assumed placement.
     for (u32 m = 0; m < set->count; m++) {
         const LoadedModule* mod = &set->mods[m];
-        if (!mod->extra || !mod->rela || !mod->nso_base)
+        if (!mod->extra || !mod->rela || !mod->nso_base ||
+            mod->total_size > UINT64_MAX - mod->nso_base)
             continue;
         const NupElf64_Rela* rela = (const NupElf64_Rela*)mod->rela;
-        const u32 n = (u32)(mod->relasz / sizeof(NupElf64_Rela));
-        for (u32 i = 0; i < n; i++) {
+        const u64 n = mod->relasz / sizeof(NupElf64_Rela);
+        for (u64 i = 0; i < n; i++) {
             if ((u32)(rela[i].r_info & 0xffffffffu) != 1027u) // R_AARCH64_RELATIVE
                 continue;
             const u64 off = (u64)rela[i].r_offset;
-            if (off + 8 > mod->total_size)
+            if (off < mod->data_mem_off || (off & 7u) != 0 ||
+                off > mod->total_size || mod->total_size - off < sizeof(u64))
                 continue;
             u64* slot = (u64*)(uintptr_t)(mod->nso_base + off);
-            if (*slot >= mod->nso_base && *slot < mod->nso_base + mod->total_size)
+            if (*slot >= mod->nso_base && *slot - mod->nso_base < mod->total_size)
                 continue; // stays inside the module
-            const s64 m_off = (s64)assumed + (s64)(*slot - mod->nso_base);
-            if (m_off < 0 || (u64)m_off >= main_mod->total_size)
+            const u64 m_off = assumed + (*slot - mod->nso_base);
+            if (m_off >= main_mod->total_size)
                 continue;
-            *slot = main_mod->nso_base + (u64)m_off;
+            *slot = main_mod->nso_base + m_off;
             slots++;
         }
     }
