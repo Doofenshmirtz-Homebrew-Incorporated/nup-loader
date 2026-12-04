@@ -1669,12 +1669,12 @@ static bool stub_sdk_mutex_is_locked(const u32* mutex) {
     return cur_handle != 0 && ((*mutex & 0xbfffffffu) == cur_handle);
 }
 
-static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
+static bool apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
                              const NupElf64_Rela* table, u64 bytes,
                              SymbolHookFn hook_fn, u32* unresolved, u32* logged_unres) {
     if (!mod || !table || bytes == 0 || !mod->nso_base ||
         mod->total_size > UINT64_MAX - mod->nso_base)
-        return;
+        return true;
     const NupElf64_Sym* syms = (const NupElf64_Sym*)mod->symtab;
     const u64 count = bytes / sizeof(NupElf64_Rela);
     for (u64 i = 0; i < count; i++) {
@@ -1692,15 +1692,21 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
         }
         if (type == R_AARCH64_TLSDESC) {
             if (mod->total_size - off >= 2 * sizeof(u64)) {
-                u64 tls_addr = 0;
-                if (g_tls_cursor + 0x1000 <= sizeof(g_tls_fallback)) {
-                    tls_addr = (u64)(uintptr_t)&g_tls_fallback[g_tls_cursor];
-                    g_tls_cursor += 0x1000;
-                } else {
-                    tls_addr = (u64)(uintptr_t)&g_tls_fallback[0];
+                const bool have_region = g_tls_cursor + 0x1000 <= sizeof(g_tls_fallback);
+                const u64 region_off = have_region ? g_tls_cursor : 0;
+                // The resolver adds up to 63 * 64 bytes for the thread slot, and each
+                // slot is 64 bytes: keep base + addend + 0x1000 inside g_tls_fallback.
+                const u64 addend = (u64)table[i].r_addend;
+                if (addend > sizeof(g_tls_fallback) - 0x1000 - region_off) {
+                    nupLogf("  WARN TLSDESC addend 0x%llx out of range in %s @ +0x%llx\n",
+                            (unsigned long long)addend, mod->name, (unsigned long long)off);
+                    return false;
                 }
+                const u64 tls_addr = (u64)(uintptr_t)&g_tls_fallback[region_off];
+                if (have_region)
+                    g_tls_cursor += 0x1000;
                 slot[0] = (u64)(uintptr_t)tlsdesc_resolver;
-                slot[1] = tls_addr + (u64)table[i].r_addend;
+                slot[1] = tls_addr + addend;
                 nupLogf("  reloc TLSDESC in %s @ +0x%llx -> buf=%016llx\n",
                         mod->name, (unsigned long long)off, (unsigned long long)slot[1]);
             }
@@ -1793,6 +1799,7 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
         else
             *slot = addr;
     }
+    return true;
 }
 
 // rtld ModuleObject layouts (Switch 1 oss-rtld & Switch 2 SDK 20+)
@@ -2204,10 +2211,11 @@ Result elfRelocateAll(ModuleSet* set, SymbolHookFn hook_fn, u32* out_unresolved)
                 (unsigned long long)(mod->pltrelsz / sizeof(NupElf64_Rela)),
                 (unsigned long long)mod->init_fn,
                 (unsigned long long)(mod->init_arraysz / sizeof(u64)));
-        apply_rela_table(set, mod, (const NupElf64_Rela*)mod->rela, mod->relasz,
-                         hook_fn, &unresolved, &logged_unres);
-        apply_rela_table(set, mod, (const NupElf64_Rela*)mod->jmprel, mod->pltrelsz,
-                         hook_fn, &unresolved, &logged_unres);
+        if (!apply_rela_table(set, mod, (const NupElf64_Rela*)mod->rela, mod->relasz,
+                              hook_fn, &unresolved, &logged_unres) ||
+            !apply_rela_table(set, mod, (const NupElf64_Rela*)mod->jmprel, mod->pltrelsz,
+                              hook_fn, &unresolved, &logged_unres))
+            return MAKERESULT(Module_Libnx, LibnxError_BadInput);
         init_module_object(mod);
     }
     rebase_cross_module_refs(set);
