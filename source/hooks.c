@@ -4,6 +4,7 @@
 // handled natively at the SVC/HIPC boundary in svc_entry.s + svc_hipc.c + vfs_romfs.c
 // so 100% of Nintendo's SDK C++ code executes unmodified across all SDK versions.
 #include "hooks.h"
+#include "quirks.h"
 #include "diag.h"
 #include "elf_loader.h"
 #include "log.h"
@@ -29,6 +30,8 @@ static bool g_tls_alloc_set = false;
 static bool (*real_MapAliasStack)(const void*, void**, const void*, size_t) = NULL;
 static char** (*real_GetHostArgv)(void) = NULL;
 static u32 (*real_OpenPreselectedUser)(void*) = NULL;
+static bool (*real_TryOpenPreselectedUser)(void*) = NULL;
+static void (*real_NvInitializeGraphics)(void*, size_t) = NULL;
 static AccountUid g_startup_uid = {};
 static bool g_startup_uid_valid = false;
 static void* (*real_NvnBootstrapLoader)(const char*) = NULL;
@@ -115,6 +118,38 @@ static u32 hook_OpenPreselectedUser(void* out_handle) {
         nupLogf("[account] nn::account::OpenUser not found; falling back to the SDK\n");
     }
     return real_OpenPreselectedUser ? real_OpenPreselectedUser(out_handle) : MAKERESULT(Module_Libnx, LibnxError_NotFound);
+}
+
+static bool hook_TryOpenPreselectedUser(void* out_handle) {
+    typedef u32 (*OpenUserFn)(void*, const AccountUid*);
+    const OpenUserFn open_user = (OpenUserFn)(uintptr_t)elfFindSymbol(
+        &g_mods, "_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE");
+    if (g_startup_uid_valid && open_user) {
+        const u32 rc = open_user(out_handle, &g_startup_uid);
+        nupLogf("[account] TryOpenPreselectedUser -> OpenUser(%016llx%016llx) rc=0x%x\n",
+                (unsigned long long)g_startup_uid.uid[1], (unsigned long long)g_startup_uid.uid[0], rc);
+        if (rc == 0)
+            return true;
+    }
+    return real_TryOpenPreselectedUser ? real_TryOpenPreselectedUser(out_handle) : false;
+}
+
+static void hook_NvInitializeGraphics(void* addr, size_t size) {
+    if (g_quirks.nv_init_heap && addr && size > 0) {
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)addr)) &&
+            mi.type != MemType_Heap && mi.type != MemType_CodeMutable) {
+            void* shadow = nupSvcHipcAllocTransferHeap((u64)size);
+            if (shadow) {
+                nupLogf("[nv] InitializeGraphics(%p, 0x%llx) non-transferable type=0x%x -> heap %p\n",
+                        addr, (unsigned long long)size, mi.type, shadow);
+                addr = shadow;
+            }
+        }
+    }
+    if (real_NvInitializeGraphics)
+        real_NvInitializeGraphics(addr, size);
 }
 
 void hooksInit(NupArchive* nup, FsFileSystem* sd,
@@ -600,6 +635,8 @@ static const HookProviderEntry g_hook_registry[] = {
     PROV_WRAP("_ZNK2nn2os6detail26ThreadManagerImplByHorizon13MapAliasStackEPPvPKvm", hook_MapAliasStack, real_MapAliasStack, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZN2nn2os11GetHostArgvEv", hook_GetHostArgv, real_GetHostArgv, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", hook_OpenPreselectedUser, real_OpenPreselectedUser, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", hook_TryOpenPreselectedUser, real_TryOpenPreselectedUser, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nv18InitializeGraphicsEPvm", hook_NvInitializeGraphics, real_NvInitializeGraphics, HOOK_PROV_SVC, false),
     { "_ZN2nn4diag6detail21GetProcessNamePointerEPPKcPm", (void*)hook_GetProcessNamePointer, NULL, HOOK_PROV_SVC, true },
     // NOTE: Never hook nnMain — sdk's __nnmusl_init_dso checks GOT[nnMain] against
     // [text_start, text_end) to recognize the main DSO and initialize ELF PT_TLS.

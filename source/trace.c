@@ -166,7 +166,7 @@ bool nupTraceShouldWrap(const char* mod_name, const char* name) {
         "_ZN2nn5audio", "_ZN2nn3hid",
         "_ZN2nn4nifm", "_ZN2nn6socket",
         "_ZN2nn4time", "_ZN2nn8settings",
-        "nninit", "nvn",
+        "nninit", "nvn", "egl", "_ZN2nv",
         NULL
     };
     for (int i = 0; prefixes[i]; i++) {

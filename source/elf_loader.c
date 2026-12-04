@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "elf_loader.h"
+#include "quirks.h"
 #include "hooks.h"
 #include "log.h"
 #include "trace.h"
@@ -369,6 +370,8 @@ u32 elfGetSdkSvc29Off(void) {
 static bool should_patch_svc(u32 imm) {
     switch (imm) {
     case 0x01u: // svcSetHeapSize
+    case 0x15u: // svcCreateTransferMemory (quirk-gated)
+        return imm != 0x15u || g_quirks.tmem_reserve_mb > 0;
     case 0x16u: // svcCloseHandle
     case 0x18u: // svcWaitSynchronization
     case 0x1Fu: // svcConnectToNamedPort

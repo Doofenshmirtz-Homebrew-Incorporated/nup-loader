@@ -25,7 +25,8 @@ bool nupSvcHipcActiveRomfsReady(void);
 
 // Called immediately after shrink_libnx_heap_for_game() so svcSetHeapSize / svcGetInfo
 // transparently hide the loader's retained heap prefix from the target game.
-void nupSvcHipcSetHostHeap(u64 heap_base, u64 host_keep);
+void nupSvcHipcSetHostHeap(u64 heap_base, u64 host_keep, u64 tmem_reserve);
+void* nupSvcHipcAllocTransferHeap(u64 size);
 
 // Mark heap allocated by Switch 1 CompatibilityPack before app startup so
 // svcGetInfo(UsedMemorySize) excludes it from the Switch 1 app's own memory view.

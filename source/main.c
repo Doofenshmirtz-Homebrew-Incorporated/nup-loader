@@ -17,6 +17,7 @@
 #include "log.h"
 #include "native_boot.h"
 #include "nup.h"
+#include "quirks.h"
 #include "nup_romfs.h"
 #include "nupvfs_proto.h"
 #include "svc_hipc.h"
@@ -723,6 +724,44 @@ static void log_host_process_info(void) {
             (unsigned long long)al_a, (unsigned long long)al_s);
 }
 
+typedef struct {
+    u64 init_start_addr;
+    bool init_start_4arg;
+    Handle main_thread;
+} MainStartCtx;
+
+static void __attribute__((noinline)) run_nn_init_start(void* arg) {
+    const MainStartCtx* ctx = (const MainStartCtx*)arg;
+    if (ctx->init_start_4arg) {
+        typedef void (*NnInitStart4Fn)(u64, u64, void (*)(void), void (*)(void));
+        ((NnInitStart4Fn)(uintptr_t)ctx->init_start_addr)(
+            (u64)ctx->main_thread, 0,
+            cb_notify_exception_ready, cb_call_initializers);
+    } else {
+        typedef void (*NnInitStart5Fn)(u64, u64, void (*)(void), void (*)(void), void (*)(void));
+        ((NnInitStart5Fn)(uintptr_t)ctx->init_start_addr)(
+            (u64)ctx->main_thread, 0,
+            cb_notify_exception_ready, cb_call_initializers, cb_call_finalizers);
+    }
+}
+
+static void __attribute__((noinline)) call_on_stack(u64 new_sp, void (*fn)(void*), void* arg) {
+    __asm__ volatile(
+        "mov x19, sp\n"
+        "mov sp, %0\n"
+        "mov x0, %2\n"
+        "blr %1\n"
+        "mov sp, x19\n"
+        :
+        : "r"(new_sp), "r"(fn), "r"(arg)
+        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+          "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+          "x16", "x17", "x18", "x19", "x30", "memory"
+    );
+}
+
+static u64 g_game_main_stack_end = 0;
+
 static void shrink_libnx_heap_for_game(void) {
     u64 heap_base = 0, heap_region_sz = 0, tot_before = 0, used_before = 0;
     const Result r_hb = svcGetInfo(&heap_base, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
@@ -801,6 +840,9 @@ static void shrink_libnx_heap_for_game(void) {
             }
         }
     }
+    if (g_game_main_stack_end >= heap_base && g_game_main_stack_end <= heap_limit &&
+        g_game_main_stack_end > high)
+        high = g_game_main_stack_end;
     u64 cursor = heap_base;
     bool reached_end = false;
     for (int i = 0; i < 256 && cursor < heap_limit; i++) {
@@ -841,10 +883,11 @@ static void shrink_libnx_heap_for_game(void) {
                 (unsigned long long)cursor);
         return;
     }
+    const u64 tmem_reserve = (u64)g_quirks.tmem_reserve_mb * 0x100000ull;
     u64 keep = 0x10000000ull;
     if (high > heap_base) {
         const u64 used_span = high - heap_base;
-        const u64 pad = 0x400000ull + 0x1fffffull;
+        const u64 pad = 0x400000ull + tmem_reserve + 0x1fffffull;
         if (used_span > UINT64_MAX - pad) {
             nupLogf("[5/6] heap shrink skipped: keep size wrap (span=0x%llx)\n",
                     (unsigned long long)used_span);
@@ -860,7 +903,8 @@ static void shrink_libnx_heap_for_game(void) {
     void* shrunk_base = NULL;
     const Result shrink_rc = svcSetHeapSize(&shrunk_base, (size_t)keep);
     if (R_SUCCEEDED(shrink_rc))
-        nupSvcHipcSetHostHeap((u64)(uintptr_t)shrunk_base, keep);
+        nupSvcHipcSetHostHeap((u64)(uintptr_t)shrunk_base, keep,
+                              (tmem_reserve && keep >= tmem_reserve) ? tmem_reserve : 0ull);
     u64 used_after = 0;
     svcGetInfo(&used_after, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     nupLogf("[5/6] heap shrink: heap_base=0x%llx high=0x%llx keep=0x%llx rc=0x%x used: 0x%llx -> 0x%llx (total=0x%llx)\n",
@@ -1363,6 +1407,8 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
                 g_nup.raw_app_root);
     }
 
+    nupQuirksLoad(&g_sd, select_title_id(entry));
+
     if (!headless) { printf("  [3/6] Mapping ExeFS NSOs via ldr:ro...\n"); consoleUpdate(NULL); }
     rc = elfLoadNupModules(&g_mods, &g_nup, exefs, exefs_count);
     if (R_FAILED(rc)) {
@@ -1472,6 +1518,17 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     }
     appletExit();
 
+    void* game_main_stack = NULL;
+    u64 want_main_stack = (u64)g_quirks.main_stack_mb * 0x100000ull;
+    g_game_main_stack_end = 0;
+    if (want_main_stack > 0) {
+        game_main_stack = aligned_alloc(0x1000, (size_t)want_main_stack);
+        if (game_main_stack) {
+            memset(game_main_stack, 0, (size_t)want_main_stack);
+            g_game_main_stack_end = (u64)(uintptr_t)game_main_stack + want_main_stack;
+        }
+    }
+
     log_host_process_info();
     nupLogSetPersistentHandle(true);
     nupDiagStartHeartbeat();
@@ -1495,19 +1552,20 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
 
     const Handle main_thread = envGetMainThreadHandle();
     if (init_start_addr) {
-        nupLogf("[6/6] calling nn::init::Start(%s, thread=0x%x) @ %016llx\n",
-                init_start_4arg ? "4arg" : "5arg",
-                main_thread, (unsigned long long)init_start_addr);
-        if (init_start_4arg) {
-            typedef void (*NnInitStart4Fn)(u64, u64, void (*)(void), void (*)(void));
-            ((NnInitStart4Fn)(uintptr_t)init_start_addr)(
-                (u64)main_thread, 0,
-                cb_notify_exception_ready, cb_call_initializers);
+        MainStartCtx mctx = { init_start_addr, init_start_4arg, main_thread };
+        if (game_main_stack) {
+            const u64 new_sp = ((u64)(uintptr_t)game_main_stack + want_main_stack) & ~0xfull;
+            nupLogf("[6/6] main stack switch (quirk): new_sp=0x%llx (size=0x%llx)\n",
+                    (unsigned long long)new_sp, (unsigned long long)want_main_stack);
+            nupLogf("[6/6] calling nn::init::Start(%s, thread=0x%x) @ %016llx\n",
+                    init_start_4arg ? "4arg" : "5arg",
+                    main_thread, (unsigned long long)init_start_addr);
+            call_on_stack(new_sp, run_nn_init_start, &mctx);
         } else {
-            typedef void (*NnInitStart5Fn)(u64, u64, void (*)(void), void (*)(void), void (*)(void));
-            ((NnInitStart5Fn)(uintptr_t)init_start_addr)(
-                (u64)main_thread, 0,
-                cb_notify_exception_ready, cb_call_initializers, cb_call_finalizers);
+            nupLogf("[6/6] calling nn::init::Start(%s, thread=0x%x) @ %016llx\n",
+                    init_start_4arg ? "4arg" : "5arg",
+                    main_thread, (unsigned long long)init_start_addr);
+            run_nn_init_start(&mctx);
         }
         nupLogf("[6/6] nn::init::Start returned\n");
     } else {

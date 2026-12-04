@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "diag.h"
+#include "quirks.h"
 #include "elf_loader.h"
 #include "log.h"
 #include "trace.h"
@@ -912,27 +913,60 @@ void nupDiagRegisterExceptionHandler(bool force) {
 }
 
 extern void __libnx_exception_entry(void);
+extern void nup_exception_trampoline(void);
 
-// rtld entry: +0 b <start>, +4 MOD0 offset, +8 cmp x0, #0, +c b.ne <exception path>.
-// The exception path loads its handler with adrp x2, <page>; ldr x2, [x2, #imm]; br x2.
-static u64 find_rtld_exception_slot(u64 base) {
-    const u32* t = (const u32*)(uintptr_t)base;
-    if (t[2] != 0xf100001fu || (t[3] & 0xff00001fu) != 0x54000001u)
+u8 g_exc_entry_stack[4096] __attribute__((aligned(16))) __attribute__((used));
+
+__asm__(
+    ".section .text.nup_exception_trampoline, \"ax\", %progbits\n"
+    ".balign 4\n"
+    ".global nup_exception_trampoline\n"
+    ".type nup_exception_trampoline, %function\n"
+    "nup_exception_trampoline:\n"
+    "  adrp x5, g_exc_entry_stack\n"
+    "  add  x5, x5, :lo12:g_exc_entry_stack\n"
+    "  add  x5, x5, #4096\n"
+    "  mov  sp, x5\n"
+    "  b    __libnx_exception_entry\n"
+    ".size nup_exception_trampoline, . - nup_exception_trampoline\n"
+    ".previous\n"
+);
+
+static u64 decode_adrp_ldr_slot(u64 pc, u32 reg) {
+    const u32 a = *(const u32*)(uintptr_t)pc;
+    const u32 l = *(const u32*)(uintptr_t)(pc + 4);
+    if ((a & 0x9f00001fu) != (0x90000000u | reg) ||
+        (l & 0xffc003ffu) != (0xf9400000u | (reg << 5) | reg))
         return 0;
-    s64 off19 = (s64)((t[3] >> 5) & 0x7ffffu);
-    if (off19 & 0x40000) off19 -= 0x80000;
-    const u64 path = base + 0xc + (u64)(off19 * 4);
-    for (u32 i = 0; i < 24; i++) {
-        const u64 pc = path + i * 4u;
-        if (pc + 8 > base + 0x4000)
-            break;
-        const u32 a = *(const u32*)(uintptr_t)pc;
-        const u32 l = *(const u32*)(uintptr_t)(pc + 4);
-        if ((a & 0x9f00001fu) != 0x90000002u || (l & 0xffc003ffu) != 0xf9400042u)
-            continue;
-        s64 imm = (s64)((((a >> 5) & 0x7ffffu) << 2) | ((a >> 29) & 3u));
-        if (imm & (1 << 20)) imm -= (1 << 21);
-        return (pc & ~0xfffull) + (u64)(imm << 12) + (u64)(((l >> 10) & 0xfffu) * 8u);
+    s64 imm = (s64)((((a >> 5) & 0x7ffffu) << 2) | ((a >> 29) & 3u));
+    if (imm & (1 << 20)) imm -= (1 << 21);
+    return (pc & ~0xfffull) + (u64)(imm << 12) + (u64)(((l >> 10) & 0xfffu) * 8u);
+}
+
+static u64 find_rtld_exception_slot(u64 base, u64 size) {
+    const u32* t = (const u32*)(uintptr_t)base;
+    if (t[2] == 0xf100001fu && (t[3] & 0xff00001fu) == 0x54000001u) {
+        s64 off19 = (s64)((t[3] >> 5) & 0x7ffffu);
+        if (off19 & 0x40000) off19 -= 0x80000;
+        const u64 path = base + 0xc + (u64)(off19 * 4);
+        for (u32 i = 0; i < 24; i++) {
+            const u64 pc = path + i * 4u;
+            if (pc + 8 > base + size) break;
+            const u64 slot = decode_adrp_ldr_slot(pc, 2);
+            if (slot) return slot;
+        }
+        return 0;
+    }
+    if (g_quirks.hbl_exc_hook && size >= 0x100 &&
+        t[2] == 0x454d4f48u && t[3] == 0x57455242u &&
+        t[0x20] == 0xf100001fu && (t[0x23] & 0xfc000000u) == 0x14000000u) {
+        s64 off26 = (s64)(t[0x23] & 0x03ffffffu);
+        if (off26 & 0x02000000) off26 -= 0x04000000;
+        const u64 stub = base + 0x8c + (u64)(off26 * 4);
+        if (stub >= base && stub + 16 <= base + size) {
+            const u64 slot = decode_adrp_ldr_slot(stub, 7);
+            if (slot) return slot;
+        }
     }
     return 0;
 }
@@ -950,7 +984,7 @@ void nupDiagHookRtldExceptionEntry(void) {
         addr = next;
         if (mi.type != MemType_CodeStatic || mi.perm != Perm_Rx || mi.size < 0x100)
             continue;
-        const u64 slot = find_rtld_exception_slot(mi.addr);
+        const u64 slot = find_rtld_exception_slot(mi.addr, mi.size);
         if (!slot)
             continue;
         MemoryInfo si = {};
@@ -961,10 +995,11 @@ void nupDiagHookRtldExceptionEntry(void) {
         }
         u64* p = (u64*)(uintptr_t)slot;
         const u64 old = *p;
-        *p = (u64)(uintptr_t)&__libnx_exception_entry;
-        nupLogf("[diag] rtld @ %016llx: exception slot %016llx %016llx -> %016llx (libnx entry)\n",
+        *p = (u64)(uintptr_t)(g_quirks.hbl_exc_hook ? &nup_exception_trampoline : &__libnx_exception_entry);
+        nupLogf("[diag] rtld @ %016llx: exception slot %016llx %016llx -> %016llx (%s)\n",
                 (unsigned long long)mi.addr, (unsigned long long)slot,
-                (unsigned long long)old, (unsigned long long)*p);
+                (unsigned long long)old, (unsigned long long)*p,
+                g_quirks.hbl_exc_hook ? "sp-safe libnx entry" : "libnx entry");
     }
 }
 
@@ -1127,13 +1162,15 @@ static void heartbeat_thread_fn(void* arg) {
     if (nupTraceIsEnabled()) {
         // High-frequency boot drain: 25ms steps for first 1s, then 100ms steps up to 2s,
         // so even an uncatchable hardware fault shortly after nnMain leaves a full trail on SD.
+        const u32 step_ms = g_quirks.fast_trace_ms ? g_quirks.fast_trace_ms : 25u;
+        const u32 steps = 1000u / step_ms;
         u32 elapsed_ms = 0;
-        for (u32 step = 1; step <= 40; step++) {
-            svcSleepThread(25000000ULL);
-            elapsed_ms += 25u;
+        for (u32 step = 1; step <= steps; step++) {
+            svcSleepThread((u64)step_ms * 1000000ULL);
+            elapsed_ms += step_ms;
             nupTracePollHeartbeat(elapsed_ms, true);
             nupLogFlush();
-            if (elapsed_ms == 1000u)
+            if (elapsed_ms >= 1000u)
                 log_heartbeat_stats(1u);
         }
         for (u32 step = 1; step <= 10; step++) {
@@ -1297,8 +1334,10 @@ static void log_erpt_summary(const u8* buf, size_t len) {
 }
 
 // Pull erpt attachments (nxdmp holds the registers/backtrace the context report lacks).
+// On Switch 2 (23.0.1), IManager::GetAttachmentList (cmd 6) takes a 600-byte buffer
+// (up to 10 x 60-byte records, no leading count header; count is the inline u32 out).
 static void nupDiagDumpAttachments(Service* r, Service* mgr, const u8* rep_id, FsFileSystem* sd) {
-    static u8 alist[0x200];
+    static u8 alist[600];
     static u8 abuf[0x10000];
     memset(alist, 0, sizeof(alist));
     struct { u8 id[20]; } in;
@@ -1308,41 +1347,45 @@ static void nupDiagDumpAttachments(Service* r, Service* mgr, const u8* rep_id, F
         .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
         .buffers = {{alist, sizeof(alist)}});
     if (R_FAILED(rc) || acount == 0) {
-        nupLogf("[erpt] attachments: none (rc=0x%x)\n", rc);
+        nupLogf("[erpt] attachments: none (rc=0x%x count=%u)\n", rc, acount);
         return;
     }
-    if (acount > 5) acount = 5;
+    nupLogf("[erpt] attachments: count=%u\n", acount);
+    if (acount > 10) acount = 10;
     for (u32 i = 0; i < acount; i++) {
-        const u8* e = alist + 8 + i * 0x58;
-        char aname[0x21] = {};
-        memcpy(aname, e + 0x38, 0x20);
-        u64 asize = 0;
-        memcpy(&asize, e + 0x30, 8);
-        nupLogf("[erpt] attachment[%u] '%s' size=%llu\n", i, aname, (unsigned long long)asize);
-        if (asize == 0) continue;
+        const u8* e = alist + i * 60;
+        nupLogf("[erpt] attachment[%u] hdr=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+                i, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
+                e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
         Service att = {};
         rc = serviceDispatch(r, 2, .out_num_objects = 1, .out_objects = &att);
         if (R_FAILED(rc)) break;
-        struct { u8 id[20]; } ain;
-        memcpy(ain.id, e + 0x14, 20);
-        rc = serviceDispatchIn(&att, 0, ain);
+        static const u32 id_offs[] = { 0, 4, 20 };
+        bool opened = false;
+        for (size_t k = 0; k < sizeof(id_offs) / sizeof(id_offs[0]); k++) {
+            struct { u8 id[20]; } ain;
+            memcpy(ain.id, e + id_offs[k], 20);
+            rc = serviceDispatchIn(&att, 0, ain);
+            if (R_SUCCEEDED(rc)) { opened = true; break; }
+        }
         s64 total = 0;
-        if (R_SUCCEEDED(rc)) {
+        if (opened) {
             s64 rsize = 0;
             rc = serviceDispatchOut(&att, 5, rsize);
             if (R_SUCCEEDED(rc) && rsize > 0) {
                 char path[64];
-                snprintf(path, sizeof(path), "/kaihen/last_attach_%u.bin", i);
+                fsFsCreateDirectory(sd, "/kaihen/traces");
+                snprintf(path, sizeof(path), "/kaihen/traces/last_attach_%u.bin", i);
                 fsFsDeleteFile(sd, path);
                 fsFsCreateFile(sd, path, 0, 0);
                 FsFile ef = {};
                 const bool f_ok = R_SUCCEEDED(fsFsOpenFile(sd, path,
                     FsOpenMode_Write | FsOpenMode_Append, &ef));
-                if (asize > 0x100000) asize = 0x100000;
-                while (total < (s64)asize) {
+                s64 limit = rsize > 0x100000 ? 0x100000 : rsize;
+                while (total < limit) {
                     u32 got = 0;
-                    u64 want = asize - (u64)total;
-                    if (want > sizeof(abuf)) want = sizeof(abuf);
+                    s64 want = limit - total;
+                    if (want > (s64)sizeof(abuf)) want = (s64)sizeof(abuf);
                     if (R_FAILED(serviceDispatchOut(&att, 1, got,
                             .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
                             .buffers = {{abuf, (size_t)want}})) || got == 0)
@@ -1355,9 +1398,15 @@ static void nupDiagDumpAttachments(Service* r, Service* mgr, const u8* rep_id, F
                     fsFileClose(&ef);
                     fsFsCommit(sd);
                 }
-                nupLogf("[erpt] dumped %lld bytes to %s\n", (long long)total, path);
+                nupLogf("[erpt] attachment[%u] dumped %lld / %lld bytes to %s\n",
+                        i, (long long)total, (long long)rsize, path);
+            } else {
+                nupLogf("[erpt] attachment[%u] GetSize failed rc=0x%x size=%lld\n",
+                        i, rc, (long long)rsize);
             }
             serviceDispatch(&att, 4);
+        } else {
+            nupLogf("[erpt] attachment[%u] Open failed rc=0x%x\n", i, rc);
         }
         serviceClose(&att);
     }
@@ -1445,10 +1494,11 @@ void nupDiagDumpLatestErpt(Handle hen_sm, FsFileSystem* sd) {
             memcpy(in.id, rep_id, 20);
             if (R_SUCCEEDED(serviceDispatchIn(&rep, 0, in))) {
                 static u8 buf[0x10000];
-                fsFsDeleteFile(sd, "/kaihen/last_erpt.bin");
-                fsFsCreateFile(sd, "/kaihen/last_erpt.bin", 0, 0);
+                fsFsCreateDirectory(sd, "/kaihen/traces");
+                fsFsDeleteFile(sd, "/kaihen/traces/last_erpt.bin");
+                fsFsCreateFile(sd, "/kaihen/traces/last_erpt.bin", 0, 0);
                 FsFile ef = {};
-                const bool f_ok = R_SUCCEEDED(fsFsOpenFile(sd, "/kaihen/last_erpt.bin",
+                const bool f_ok = R_SUCCEEDED(fsFsOpenFile(sd, "/kaihen/traces/last_erpt.bin",
                                                            FsOpenMode_Write | FsOpenMode_Append, &ef));
                 s64 pos = 0;
                 bool code_logged = false;
@@ -1475,7 +1525,7 @@ void nupDiagDumpLatestErpt(Handle hen_sm, FsFileSystem* sd) {
                                     strcmp(code, "2168-0003") == 0 ? " (Misaligned Access)" :
                                     strcmp(code, "2168-0006") == 0 ? " (Break / Abort)" :
                                     strcmp(code, "2168-0008") == 0 ? " (Disallowed SVC)" : "";
-                                nupLogf("[erpt] latest ErrorCode='%s'%s [idx=%u] (dumped %lld bytes to /kaihen/last_erpt.bin)\n",
+                                nupLogf("[erpt] latest ErrorCode='%s'%s [idx=%u] (dumped %lld bytes to /kaihen/traces/last_erpt.bin)\n",
                                         code, desc, chosen_k, (long long)pos);
                                 code_logged = true;
                                 break;
@@ -1489,7 +1539,7 @@ void nupDiagDumpLatestErpt(Handle hen_sm, FsFileSystem* sd) {
                     fsFsCommit(sd);
                 }
                 if (!code_logged)
-                    nupLogf("[erpt] dumped %lld bytes [idx=%u] to /kaihen/last_erpt.bin\n", (long long)pos, chosen_k);
+                    nupLogf("[erpt] dumped %lld bytes [idx=%u] to /kaihen/traces/last_erpt.bin\n", (long long)pos, chosen_k);
                 if (pos > 0)
                     log_erpt_summary(buf, (size_t)pos);
                 serviceDispatch(&rep, 4);

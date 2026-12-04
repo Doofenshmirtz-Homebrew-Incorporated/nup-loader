@@ -2415,14 +2415,58 @@ void nupSvcHipcSetNvHandle(Handle nv_session) {
     g_preopened_nv = nv_session;
 }
 
-void nupSvcHipcSetHostHeap(u64 heap_base, u64 host_keep) {
+static u64 g_tmem_pool_base = 0;
+static u64 g_tmem_pool_cursor = 0;
+static u64 g_tmem_pool_end = 0;
+
+void nupSvcHipcSetHostHeap(u64 heap_base, u64 host_keep, u64 tmem_reserve) {
     g_host_heap_base = heap_base;
     g_host_heap_keep = host_keep;
     g_game_heap_size = 0;
     g_compat_heap_reserved = 0;
     g_compat_heap_marked = false;
-    nupLogf("[svc-mem] host heap slice locked: base=0x%llx keep=0x%llx\n",
-            (unsigned long long)heap_base, (unsigned long long)host_keep);
+    if (tmem_reserve > 0 && tmem_reserve <= host_keep) {
+        g_tmem_pool_base = heap_base + host_keep - tmem_reserve;
+        g_tmem_pool_cursor = g_tmem_pool_base;
+        g_tmem_pool_end = heap_base + host_keep;
+    } else {
+        g_tmem_pool_base = g_tmem_pool_cursor = g_tmem_pool_end = 0;
+    }
+    if (g_tmem_pool_end > g_tmem_pool_base) {
+        nupLogf("[svc-mem] host heap slice locked: base=0x%llx keep=0x%llx tmem_pool=0x%llx+0x%llx\n",
+                (unsigned long long)heap_base, (unsigned long long)host_keep,
+                (unsigned long long)g_tmem_pool_base,
+                (unsigned long long)(g_tmem_pool_end - g_tmem_pool_base));
+    } else {
+        nupLogf("[svc-mem] host heap slice locked: base=0x%llx keep=0x%llx\n",
+                (unsigned long long)heap_base, (unsigned long long)host_keep);
+    }
+}
+
+void* nupSvcHipcAllocTransferHeap(u64 size) {
+    if (!size || !g_host_heap_keep) return NULL;
+    const u64 aligned = (size + 0x1fffffull) & ~0x1fffffull;
+    nupSpinLock(&g_svc_lock);
+    const u64 cur_total = g_host_heap_keep + g_game_heap_size;
+    if (aligned > UINT64_MAX - cur_total) {
+        nupSpinUnlock(&g_svc_lock);
+        return NULL;
+    }
+    void* base = NULL;
+    const Result rc = svcSetHeapSize(&base, (size_t)(cur_total + aligned));
+    if (R_FAILED(rc)) {
+        nupSpinUnlock(&g_svc_lock);
+        nupLogf("[svc-mem] AllocTransferHeap(0x%llx) svcSetHeapSize(0x%llx) failed rc=0x%x\n",
+                (unsigned long long)size, (unsigned long long)(cur_total + aligned), rc);
+        return NULL;
+    }
+    void* slice = (u8*)base + cur_total;
+    g_game_heap_size += aligned;
+    nupSpinUnlock(&g_svc_lock);
+    nupLogf("[svc-mem] AllocTransferHeap(0x%llx -> 0x%llx) -> %p (total=0x%llx)\n",
+            (unsigned long long)size, (unsigned long long)aligned,
+            slice, (unsigned long long)(cur_total + aligned));
+    return slice;
 }
 
 void nupSvcHipcMarkCompatHeapEnd(void) {
@@ -2480,6 +2524,46 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         nupLogf("[svc-mem] SetHeapSize(0x%llx) -> 0x%x addr=0x%llx (total=0x%llx)\n",
                 (unsigned long long)req_sz, rc, (unsigned long long)regs[1],
                 (unsigned long long)(g_host_heap_keep + req_sz));
+        return 1;
+    }
+
+    case 0x15: { // svcCreateTransferMemory(out_handle: w1, addr: x1, size: x2, perm: w3)
+        const u64 addr = regs[1];
+        const u64 size = regs[2];
+        const u32 perm = (u32)regs[3];
+        Handle out_h = INVALID_HANDLE;
+        Result rc = svcCreateTransferMemory(&out_h, (void*)(uintptr_t)addr, (size_t)size, perm);
+        if (R_SUCCEEDED(rc)) {
+            regs[0] = 0;
+            regs[1] = out_h;
+            return 1;
+        }
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        svcQueryMemory(&mi, &pi, addr);
+        nupLogf("[svc-mem] CreateTransferMemory(addr=0x%llx size=0x%llx perm=%u) native rc=0x%x type=0x%x\n",
+                (unsigned long long)addr, (unsigned long long)size, perm, rc, mi.type);
+        if (size > 0 && (size & 0xfffull) == 0 && g_tmem_pool_end > g_tmem_pool_base) {
+            u64 shadow = 0;
+            nupSpinLock(&g_svc_lock);
+            if (size <= g_tmem_pool_end - g_tmem_pool_cursor) {
+                shadow = g_tmem_pool_cursor;
+                g_tmem_pool_cursor += size;
+            }
+            nupSpinUnlock(&g_svc_lock);
+            if (shadow) {
+                if (mi.perm & Perm_R)
+                    memcpy((void*)(uintptr_t)shadow, (const void*)(uintptr_t)addr, (size_t)size);
+                else
+                    memset((void*)(uintptr_t)shadow, 0, (size_t)size);
+                out_h = INVALID_HANDLE;
+                rc = svcCreateTransferMemory(&out_h, (void*)(uintptr_t)shadow, (size_t)size, perm);
+                nupLogf("[svc-mem] CreateTransferMemory shadow=0x%llx size=0x%llx -> rc=0x%x h=0x%x\n",
+                        (unsigned long long)shadow, (unsigned long long)size, rc, out_h);
+            }
+        }
+        regs[0] = rc;
+        regs[1] = R_SUCCEEDED(rc) ? out_h : 0;
         return 1;
     }
 
@@ -2684,7 +2768,8 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
             u64 val = 0;
             const Result rc = svcGetInfo(&val, type, h, sub);
             if (R_SUCCEEDED(rc)) {
-                val = (val > g_host_heap_keep) ? (val - g_host_heap_keep) : 0;
+                const u64 hide = g_host_heap_keep + (g_caps.target_is_switch1 ? g_compat_heap_reserved : 0ull);
+                val = (val > hide) ? (val - hide) : 0;
                 if (g_caps.target_is_switch1 && val > 0xD0000000ull)
                     val = 0xD0000000ull; // 3.25 GiB Switch 1 ceiling
             }
