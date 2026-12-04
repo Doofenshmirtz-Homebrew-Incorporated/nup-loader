@@ -1125,6 +1125,14 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
             snprintf(pname.name, sizeof(pname.name), "%s", NUPVFS_PLUGIN_NAME);
             Service vfs = {};
             if (R_SUCCEEDED(henOpenPlugin(&hen, &pname, &vfs))) {
+                Handle fs_proc = INVALID_HANDLE;
+                if (R_SUCCEEDED(serviceDispatch(&hen, HEN_CMD_GET_FS_PROCESS, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &fs_proc)) && fs_proc != INVALID_HANDLE) {
+                    u32 sp_active = 0;
+                    serviceDispatchOut(&vfs, NupVfsCmd_GiveFsProcess, sp_active,
+                        .in_num_handles = 1,
+                        .in_handles = { fs_proc });
+                    svcCloseHandle(fs_proc);
+                }
                 if (R_SUCCEEDED(serviceDispatchOut(&vfs, NupVfsCmd_GetInfo, vfs_info)) &&
                     vfs_info.magic == NUPVFS_MAGIC) {
                     vfs_h = vfs.session;
@@ -1373,6 +1381,7 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
 
     const u64 sel_tid = select_title_id(entry);
     elfAttachSwitch1Compat(&g_mods, sel_tid, target_stack == NUP_STACK_SWITCH1);
+    nupDiagHookRtldExceptionEntry();
     NupRuntimeCapabilities caps = {};
     nupCollectRuntimeCaps(&caps, &g_nup, exefs, exefs_count, &g_mods, sel_tid);
     if (trace_mode) {
@@ -1384,7 +1393,7 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     nupLogf("[4/6] hooksInit start...\n");
     g_romfs_ui_printed = false;
     vfsRomfsSetProgressCallback(headless ? NULL : romfs_progress_ui);
-    hooksInit(&g_nup, &g_sd, &caps, hen_sm);
+    hooksInit(&g_nup, &g_sd, &caps, hen_sm, !headless);
     vfsRomfsSetProgressCallback(NULL);
     if (!headless && g_romfs_ui_printed) { printf("\n"); consoleUpdate(NULL); }
     // nupSvcHipcInit built the .nup's RomFS tables just now. Without them every RomFS mount of
@@ -1577,6 +1586,29 @@ static void show_headless_refusal(void) {
 int main(int argc, char** argv) {
     if (R_SUCCEEDED(fsOpenSdCardFileSystem(&g_sd)))
         g_sd_open = true;
+
+    // Donate FS's process handle to nupvfs.nso from foreground homebrew so FS
+    // sigpatches activate cleanly without plugin->RO->HEN deadlock.
+    {
+        Service ro = {}, hen = {}, vfs = {};
+        Handle fs_proc = INVALID_HANDLE;
+        if (R_SUCCEEDED(kaihenGetRoSession(&ro)) &&
+            R_SUCCEEDED(kaihenOpenHomebrewSession(&ro, &hen))) {
+            if (R_SUCCEEDED(serviceDispatch(&hen, HEN_CMD_GET_FS_PROCESS, .out_handle_attrs = { SfOutHandleAttr_HipcCopy }, .out_handles = &fs_proc)) && fs_proc != INVALID_HANDLE) {
+                HenPluginName pname = {};
+                snprintf(pname.name, sizeof(pname.name), "%s", NUPVFS_PLUGIN_NAME);
+                if (R_SUCCEEDED(henOpenPlugin(&hen, &pname, &vfs))) {
+                    u32 sp_active = 0;
+                    serviceDispatchOut(&vfs, NupVfsCmd_GiveFsProcess, sp_active,
+                        .in_num_handles = 1,
+                        .in_handles = { fs_proc });
+                    serviceClose(&vfs);
+                }
+                svcCloseHandle(fs_proc);
+            }
+            serviceClose(&hen);
+        }
+    }
 
     NupEntry auto_entry = {};
     bool auto_trace = false;

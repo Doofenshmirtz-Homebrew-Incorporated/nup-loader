@@ -911,6 +911,63 @@ void nupDiagRegisterExceptionHandler(bool force) {
     }
 }
 
+extern void __libnx_exception_entry(void);
+
+// rtld entry: +0 b <start>, +4 MOD0 offset, +8 cmp x0, #0, +c b.ne <exception path>.
+// The exception path loads its handler with adrp x2, <page>; ldr x2, [x2, #imm]; br x2.
+static u64 find_rtld_exception_slot(u64 base) {
+    const u32* t = (const u32*)(uintptr_t)base;
+    if (t[2] != 0xf100001fu || (t[3] & 0xff00001fu) != 0x54000001u)
+        return 0;
+    s64 off19 = (s64)((t[3] >> 5) & 0x7ffffu);
+    if (off19 & 0x40000) off19 -= 0x80000;
+    const u64 path = base + 0xc + (u64)(off19 * 4);
+    for (u32 i = 0; i < 24; i++) {
+        const u64 pc = path + i * 4u;
+        if (pc + 8 > base + 0x4000)
+            break;
+        const u32 a = *(const u32*)(uintptr_t)pc;
+        const u32 l = *(const u32*)(uintptr_t)(pc + 4);
+        if ((a & 0x9f00001fu) != 0x90000002u || (l & 0xffc003ffu) != 0xf9400042u)
+            continue;
+        s64 imm = (s64)((((a >> 5) & 0x7ffffu) << 2) | ((a >> 29) & 3u));
+        if (imm & (1 << 20)) imm -= (1 << 21);
+        return (pc & ~0xfffull) + (u64)(imm << 12) + (u64)(((l >> 10) & 0xfffu) * 8u);
+    }
+    return 0;
+}
+
+void nupDiagHookRtldExceptionEntry(void) {
+    u64 addr = 0;
+    for (int iter = 0; iter < 1024; iter++) {
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) || mi.size == 0)
+            break;
+        const u64 next = mi.addr + mi.size;
+        if (next <= addr)
+            break;
+        addr = next;
+        if (mi.type != MemType_CodeStatic || mi.perm != Perm_Rx || mi.size < 0x100)
+            continue;
+        const u64 slot = find_rtld_exception_slot(mi.addr);
+        if (!slot)
+            continue;
+        MemoryInfo si = {};
+        if (R_FAILED(svcQueryMemory(&si, &pi, slot)) || (si.perm & Perm_Rw) != Perm_Rw || (slot & 7)) {
+            nupLogf("[diag] rtld @ %016llx: exception slot %016llx not writable, skipped\n",
+                    (unsigned long long)mi.addr, (unsigned long long)slot);
+            continue;
+        }
+        u64* p = (u64*)(uintptr_t)slot;
+        const u64 old = *p;
+        *p = (u64)(uintptr_t)&__libnx_exception_entry;
+        nupLogf("[diag] rtld @ %016llx: exception slot %016llx %016llx -> %016llx (libnx entry)\n",
+                (unsigned long long)mi.addr, (unsigned long long)slot,
+                (unsigned long long)old, (unsigned long long)*p);
+    }
+}
+
 void nupDiagRegisterAbortObservers(void) {
     if (g_abort_observers_registered)
         return;

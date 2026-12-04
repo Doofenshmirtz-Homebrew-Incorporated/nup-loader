@@ -28,6 +28,9 @@ static void (*real_SetTlsAlloc)(void* (*)(size_t, size_t), void (*)(void*, size_
 static bool g_tls_alloc_set = false;
 static bool (*real_MapAliasStack)(const void*, void**, const void*, size_t) = NULL;
 static char** (*real_GetHostArgv)(void) = NULL;
+static u32 (*real_OpenPreselectedUser)(void*) = NULL;
+static AccountUid g_startup_uid = {};
+static bool g_startup_uid_valid = false;
 static void* (*real_NvnBootstrapLoader)(const char*) = NULL;
 static void (*real_AbortImpl0)(void) = NULL;
 static void (*real_AbortImplRes)(const u32*) = NULL;
@@ -60,8 +63,62 @@ static u32 g_nvn_shader_fail = 0;
 static volatile u32 g_nvn_err_logged = 0;
 static volatile u32 g_nvn_shader_ver_warned = 0;
 
+// The PreselectedUser launch parameter is popped once per process, and libnx's
+// accountInitialize pops it (hbmenu, this loader, any NRO before the game). The game's
+// nn::account::OpenPreselectedUser then finds nothing and aborts. The loader owns the
+// startup user instead: resolved here while libnx services are still up, and opened
+// for the game by hook_OpenPreselectedUser.
+static void resolve_startup_user(bool interactive) {
+    memset(&g_startup_uid, 0, sizeof(g_startup_uid));
+    g_startup_uid_valid = false;
+    const char* src = NULL;
+    const AccountUid* env_uid = envGetUserIdStorage();
+    if (env_uid && accountUidIsValid(env_uid)) {
+        g_startup_uid = *env_uid;
+        src = "hbloader";
+    } else {
+        Result rc = accountInitialize(AccountServiceType_Application);
+        if (R_SUCCEEDED(rc)) {
+            if (R_SUCCEEDED(accountGetPreselectedUser(&g_startup_uid)) && accountUidIsValid(&g_startup_uid))
+                src = "preselected";
+            else if (interactive && R_SUCCEEDED(pselShowUserSelector(&g_startup_uid, &(PselUserSelectionSettings){0})) &&
+                     accountUidIsValid(&g_startup_uid))
+                src = "selector";
+            else if (R_SUCCEEDED(accountGetLastOpenedUser(&g_startup_uid)) && accountUidIsValid(&g_startup_uid))
+                src = "last-opened";
+            accountExit();
+        } else {
+            nupLogf("[account] accountInitialize failed: 0x%x\n", rc);
+        }
+    }
+    g_startup_uid_valid = src != NULL;
+    if (g_startup_uid_valid)
+        nupLogf("[account] startup user %016llx%016llx (%s)\n",
+                (unsigned long long)g_startup_uid.uid[1], (unsigned long long)g_startup_uid.uid[0], src);
+    else
+        nupLogf("[account] no startup user found; OpenPreselectedUser left to the SDK\n");
+}
+
+// Returns nn::Result in w0: the game checks it right after the call and, on non-zero,
+// cancels its network request and retries.
+static u32 hook_OpenPreselectedUser(void* out_handle) {
+    typedef u32 (*OpenUserFn)(void*, const AccountUid*);
+    const OpenUserFn open_user = (OpenUserFn)(uintptr_t)elfFindSymbol(
+        &g_mods, "_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE");
+    if (g_startup_uid_valid && open_user) {
+        const u32 rc = open_user(out_handle, &g_startup_uid);
+        nupLogf("[account] OpenPreselectedUser -> OpenUser(%016llx%016llx) rc=0x%x\n",
+                (unsigned long long)g_startup_uid.uid[1], (unsigned long long)g_startup_uid.uid[0], rc);
+        if (rc == 0)
+            return 0;
+    } else if (g_startup_uid_valid) {
+        nupLogf("[account] nn::account::OpenUser not found; falling back to the SDK\n");
+    }
+    return real_OpenPreselectedUser ? real_OpenPreselectedUser(out_handle) : MAKERESULT(Module_Libnx, LibnxError_NotFound);
+}
+
 void hooksInit(NupArchive* nup, FsFileSystem* sd,
-               const NupRuntimeCapabilities* caps, Handle hen_sm_proxy) {
+               const NupRuntimeCapabilities* caps, Handle hen_sm_proxy, bool interactive) {
     if (caps) g_caps = *caps;
     else memset(&g_caps, 0, sizeof(g_caps));
     g_open_file_count = 0;
@@ -74,6 +131,7 @@ void hooksInit(NupArchive* nup, FsFileSystem* sd,
     g_nvn_err_logged = 0;
     g_nvn_shader_ver_warned = 0;
     g_tls_alloc_set = false;
+    resolve_startup_user(interactive);
     nupSvcHipcInit(nup, sd, caps, hen_sm_proxy);
 }
 
@@ -541,6 +599,7 @@ static const HookProviderEntry g_hook_registry[] = {
     PROV_WRAP("_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE", hook_SetTlsAlloc, real_SetTlsAlloc, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZNK2nn2os6detail26ThreadManagerImplByHorizon13MapAliasStackEPPvPKvm", hook_MapAliasStack, real_MapAliasStack, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZN2nn2os11GetHostArgvEv", hook_GetHostArgv, real_GetHostArgv, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", hook_OpenPreselectedUser, real_OpenPreselectedUser, HOOK_PROV_SVC, false),
     { "_ZN2nn4diag6detail21GetProcessNamePointerEPPKcPm", (void*)hook_GetProcessNamePointer, NULL, HOOK_PROV_SVC, true },
     // NOTE: Never hook nnMain — sdk's __nnmusl_init_dso checks GOT[nnMain] against
     // [text_start, text_end) to recognize the main DSO and initialize ELF PT_TLS.

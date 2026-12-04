@@ -3,6 +3,7 @@
 #include "home_fallback_icon.h"
 #include "log.h"
 #include "nup.h"
+#include "nupvfs_proto.h"
 
 #include <ctype.h>
 #include <setjmp.h>
@@ -1142,12 +1143,39 @@ typedef struct {
     u8 pad[7];
 } HomeIdsRecord;
 
+static void donate_fs_process_to_nupvfs(void) {
+    Service ro = {}, hen = {}, vfs = {};
+    Handle fs_proc = INVALID_HANDLE;
+    if (R_SUCCEEDED(kaihenGetRoSession(&ro)) &&
+        R_SUCCEEDED(kaihenOpenHomebrewSession(&ro, &hen))) {
+        if (R_SUCCEEDED(serviceDispatch(&hen, HEN_CMD_GET_FS_PROCESS,
+                .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+                .out_handles = &fs_proc)) && fs_proc != INVALID_HANDLE) {
+            HenPluginName pname = {};
+            snprintf(pname.name, sizeof(pname.name), "%s", NUPVFS_PLUGIN_NAME);
+            if (R_SUCCEEDED(henOpenPlugin(&hen, &pname, &vfs))) {
+                u32 active = 0;
+                serviceDispatchOut(&vfs, NupVfsCmd_GiveFsProcess, active,
+                    .in_num_handles = 1,
+                    .in_handles = { fs_proc });
+                serviceClose(&vfs);
+            }
+            svcCloseHandle(fs_proc);
+        }
+        serviceClose(&hen);
+    }
+}
+
 Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
                             char* out_msg, size_t out_msg_sz) {
     if (!sd || !entry || !entry->title_id || !entry->path[0]) {
         set_msg(out_msg, out_msg_sz, "HOME install: invalid entry");
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
+
+    // Ensure nupvfs.nso has FS's process handle so HOME NCA sigpatches activate
+    // without nupvfs calling back into RO->HEN (avoids RO<->HEN deadlock).
+    donate_fs_process_to_nupvfs();
 
     u8 header_key[32] = {};
     if (!load_header_key(sd, header_key)) {
@@ -1272,42 +1300,39 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
             hosversionSet(MAKEHOSVERSION(23, 0, 1));
     }
 
-    // Install into NCM (try SdCard first; fall back to BuiltInUser on non-Express SD cards)
+    // Install into NCM on SD card only (never fall back to BuiltInUser/NAND)
     rc = ncmInitialize();
     if (R_FAILED(rc)) { set_msg(out_msg, out_msg_sz, "HOME install: ncmInit failed 0x%x", rc); goto cleanup; }
     NcmContentStorage cs = {};
     NcmContentMetaDatabase db = {};
-    NcmStorageId target_storage = NcmStorageId_SdCard;
+    const NcmStorageId target_storage = NcmStorageId_SdCard;
     bool ncm_opened = false;
-    static const NcmStorageId k_storages[2] = { NcmStorageId_SdCard, NcmStorageId_BuiltInUser };
-    for (int si = 0; si < 2; si++) {
-        NcmStorageId st = k_storages[si];
-        Result rc_cs = ncmOpenContentStorage(&cs, st);
+    {
+        Result rc_cs = ncmOpenContentStorage(&cs, target_storage);
         if (R_FAILED(rc_cs)) {
-            (void)ncmActivateContentStorage(st);
-            rc_cs = ncmOpenContentStorage(&cs, st);
+            (void)ncmActivateContentStorage(target_storage);
+            rc_cs = ncmOpenContentStorage(&cs, target_storage);
         }
-        if (R_FAILED(rc_cs)) {
+        if (R_SUCCEEDED(rc_cs)) {
+            Result rc_db = ncmOpenContentMetaDatabase(&db, target_storage);
+            if (R_FAILED(rc_db)) {
+                (void)ncmActivateContentMetaDatabase(target_storage);
+                rc_db = ncmOpenContentMetaDatabase(&db, target_storage);
+            }
+            if (R_SUCCEEDED(rc_db)) {
+                ncm_opened = true;
+                rc = 0;
+            } else {
+                ncmContentStorageClose(&cs);
+                rc = rc_db;
+            }
+        } else {
             rc = rc_cs;
-            continue;
         }
-        Result rc_db = ncmOpenContentMetaDatabase(&db, st);
-        if (R_FAILED(rc_db)) {
-            (void)ncmActivateContentMetaDatabase(st);
-            rc_db = ncmOpenContentMetaDatabase(&db, st);
-        }
-        if (R_SUCCEEDED(rc_db)) {
-            target_storage = st;
-            ncm_opened = true;
-            rc = 0;
-            break;
-        }
-        ncmContentStorageClose(&cs);
-        rc = rc_db;
     }
     if (!ncm_opened) {
         ncmExit();
-        set_msg(out_msg, out_msg_sz, "HOME install: open NCM (SD+User) failed 0x%x", rc);
+        set_msg(out_msg, out_msg_sz, "HOME install: open NCM (SD) failed 0x%x", rc);
         goto cleanup;
     }
 

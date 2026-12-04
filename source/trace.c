@@ -363,7 +363,10 @@ void nupTracePollHeartbeat(u32 elapsed_ms, bool boot_phase) {
     u32 slot_count = __atomic_load_n(&g_slot_count, __ATOMIC_ACQUIRE);
     if (slot_count > NUP_TRACE_MAX_SLOTS)
         slot_count = NUP_TRACE_MAX_SLOTS;
-    for (u32 i = 0; i < slot_count && logged_now < 48; i++) {
+    // Steady state caps a poll at 48 lines. Boot phase drains every pending entry, flushing to
+    // SD per 48 lines so the 64 KiB log ring cannot overflow: an early fault kills the process
+    // before the next poll, and anything left pending would be lost.
+    for (u32 i = 0; i < slot_count && (boot_phase || logged_now < 48); i++) {
         const u32 h = __atomic_load_n(&g_slots[i].hits, __ATOMIC_ACQUIRE);
         if (h > 0 && g_slots[i].logged == 0) {
             const char* mod_name = g_slots[i].mod_name;
@@ -412,6 +415,8 @@ void nupTracePollHeartbeat(u32 elapsed_ms, bool boot_phase) {
                                 (unsigned long long)g_slots[i].first_x0,
                                 (unsigned long long)g_slots[i].first_x1, lr_s);
             logged_now++;
+            if (boot_phase && (logged_now % 48u) == 0)
+                nupLogFlush();
         }
     }
 

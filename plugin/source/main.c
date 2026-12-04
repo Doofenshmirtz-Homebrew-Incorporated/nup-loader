@@ -148,10 +148,6 @@ static void sigpatch_remove(void) {
         }
         serviceClose(&g_ro_dmnt);
     }
-    if (g_sig_fs_proc != INVALID_HANDLE) {
-        svcCloseHandle(g_sig_fs_proc);
-        g_sig_fs_proc = INVALID_HANDLE;
-    }
     memset(g_sig_patches, 0, sizeof(g_sig_patches));
     memset(&g_sig, 0, sizeof(g_sig));
     g_sig_located = false;
@@ -162,41 +158,38 @@ static bool sigpatch_apply(void) {
     if (g_sigpatch_active)
         return true;
 
-    Service hen = {};
-    Handle fs_proc = INVALID_HANDLE;
-    Result rc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
-    for (int attempt = 0; attempt < 6; attempt++) {
-        rc = open_hen_from_plugin(&hen);
-        if (R_SUCCEEDED(rc)) {
-            rc = henGetFilesystemProcess(&hen, &fs_proc);
-            serviceClose(&hen);
-        }
-        if (R_SUCCEEDED(rc) && fs_proc != INVALID_HANDLE)
-            break;
-        svcSleepThread(500000000ULL);
-    }
-    if (R_FAILED(rc) || fs_proc == INVALID_HANDLE) {
-        nupLogf("[sigpatch] henGetFilesystemProcess failed: 0x%x\n", rc);
+    // Never open HEN from inside a plugin (goes through ldr:ro -> RO waits on HEN
+    // while HEN may wait on RO, deadlocking the console — SeedSwap 1.3.1 fix).
+    // Wait for a foreground NRO (nup-loader) to hand us FS's process handle via
+    // NupVfsCmd_GiveFsProcess.
+    if (g_sig_fs_proc == INVALID_HANDLE) {
         return false;
     }
 
-    rc = ouncehenOpenCodePatchService(&g_ro_dmnt);
-    if (R_FAILED(rc)) {
-        nupLogf("[sigpatch] ouncehenOpenCodePatchService failed: 0x%x\n", rc);
-        svcCloseHandle(fs_proc);
-        return false;
+    if (!serviceIsActive(&g_ro_dmnt)) {
+        const Result rc = ouncehenOpenCodePatchService(&g_ro_dmnt);
+        if (R_FAILED(rc)) {
+            nupLogf("[sigpatch] ouncehenOpenCodePatchService failed: 0x%x\n", rc);
+            return false;
+        }
     }
-    g_sig_fs_proc = fs_proc;
 
     u64 text_base = 0, text_size = 0;
     u64 cursor = 0;
-    for (u32 step = 0; step < 512; step++) {
+    for (u32 step = 0; step < 4096; step++) {
         MemoryInfo mi = {};
         if (R_FAILED(ouncehenQueryFsMemory(&g_ro_dmnt, g_sig_fs_proc, cursor, &mi)) || !mi.size)
             break;
         if (mi.type == MemType_CodeStatic && (mi.perm & Perm_X) && mi.size >= 0x100000ull) {
+            u64 n = mi.size;
+            MemoryInfo tail = {};
+            if (mi.perm == Perm_X &&
+                R_SUCCEEDED(ouncehenQueryFsMemory(&g_ro_dmnt, g_sig_fs_proc, mi.addr + mi.size, &tail)) &&
+                tail.type == MemType_CodeStatic && tail.perm == Perm_Rx && tail.size == 0x1000) {
+                n += 0x1000;
+            }
             text_base = mi.addr;
-            text_size = mi.size;
+            text_size = n;
             break;
         }
         if (mi.size > UINT64_MAX - mi.addr)
@@ -232,8 +225,9 @@ static bool sigpatch_apply(void) {
     }
 
     g_sigpatch_active = true;
-    nupLogf("[sigpatch] ACTIVE: found=0x%x on=0x%x (HDR1/2+SAVE+CODEINFO+READER)\n",
-            (unsigned)g_sig.found, (unsigned)g_sig.on);
+    nupLogf("[sigpatch] ACTIVE: found=0x%x on=0x%x text=0x%llx+0x%llx\n",
+            (unsigned)g_sig.found, (unsigned)g_sig.on,
+            (unsigned long long)text_base, (unsigned long long)text_size);
     return true;
 }
 
@@ -770,7 +764,21 @@ static Result serve_client_request(Handle session) {
     const bool valid = end <= snap + IPC_MSG_SIZE && in_data <= end &&
                        hdr->magic == CMIF_IN_HEADER_MAGIC && hdr->version <= 1;
 
-    close_req_handles(&p);
+    const bool keep_fs_handle = valid &&
+                                (p.meta.type == CmifCommandType_Request ||
+                                 p.meta.type == CmifCommandType_RequestWithContext) &&
+                                hdr->command_id == NupVfsCmd_GiveFsProcess &&
+                                p.meta.num_copy_handles >= 1;
+    Handle donated_fs = INVALID_HANDLE;
+    if (keep_fs_handle) {
+        donated_fs = p.data.copy_handles[0];
+        for (u32 i = 1; i < p.meta.num_copy_handles; i++)
+            svcCloseHandle(p.data.copy_handles[i]);
+        for (u32 i = 0; i < p.meta.num_move_handles; i++)
+            svcCloseHandle(p.data.move_handles[i]);
+    } else {
+        close_req_handles(&p);
+    }
 
     if (valid && p.meta.type == CmifCommandType_Control && hdr->command_id == 3u) {
         const u16 psz = 0;
@@ -880,6 +888,25 @@ static Result serve_client_request(Handle session) {
         }
         mutexUnlock(&g_vfs_lock);
         write_cmif_reply(msg, 0, &out_g, sizeof(out_g), NULL, 0);
+        return send_reply(session);
+    }
+    case NupVfsCmd_GiveFsProcess: {
+        Result rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        if (donated_fs != INVALID_HANDLE) {
+            if (g_sig_fs_proc == INVALID_HANDLE) {
+                g_sig_fs_proc = donated_fs;
+                donated_fs = INVALID_HANDLE;
+                nupLogf("[sigpatch] received FS process handle=0x%x from client\n", g_sig_fs_proc);
+            } else {
+                svcCloseHandle(donated_fs);
+                donated_fs = INVALID_HANDLE;
+            }
+            if (g_settings[6].value && !g_sigpatch_active)
+                sigpatch_apply();
+            rc = 0;
+        }
+        const u32 active = g_sigpatch_active ? 1u : 0u;
+        write_cmif_reply(msg, rc, &active, sizeof(active), NULL, 0);
         return send_reply(session);
     }
     default:
@@ -1028,6 +1055,10 @@ int main(void) {
     }
 
     sigpatch_remove();
+    if (g_sig_fs_proc != INVALID_HANDLE) {
+        svcCloseHandle(g_sig_fs_proc);
+        g_sig_fs_proc = INVALID_HANDLE;
+    }
     clear_all_slots();
     mutexLock(&g_srv.sessions_lock);
     for (u32 s = 0; s < MAX_CLIENT_SESSIONS; s++) {

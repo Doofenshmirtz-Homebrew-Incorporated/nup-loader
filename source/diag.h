@@ -11,6 +11,11 @@ void nupFmtAddrMod(u64 addr, char* out, size_t sz);
 
 void nupDiagReset(void);
 void nupDiagRegisterExceptionHandler(bool force);
+// Routes CPU exceptions to the loader's libnx handler. The process entry is the donor's
+// rtld, which on an exception jumps through a pointer in its own .data and, when that is
+// empty, returns 0xf801 to the kernel (crash report, process killed). This writes
+// __libnx_exception_entry into that slot.
+void nupDiagHookRtldExceptionEntry(void);
 void nupDiagRegisterAbortObservers(void);
 void nupDiagStartHeartbeat(void);
 void nupDiagDumpLatestErpt(Handle hen_sm, FsFileSystem* sd);

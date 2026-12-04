@@ -18,8 +18,10 @@ typedef enum {
     HOOK_PROV_SVC,      // SM proxy / VI / NVN / Boot & Abort diagnostics
 } HookProviderKind;
 
+// interactive: the loader's UI is up, so a missing startup user may be asked for with the
+// system user selector; headless launches fall back to the last opened user.
 void hooksInit(NupArchive* nup, FsFileSystem* sd,
-               const NupRuntimeCapabilities* caps, Handle hen_sm_proxy);
+               const NupRuntimeCapabilities* caps, Handle hen_sm_proxy, bool interactive);
 void hooksSetNvHandle(Handle nv_session);
 void hooksMarkCompatHeapEnd(void);
 

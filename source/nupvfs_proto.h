@@ -23,6 +23,9 @@
 #define NUPVFS_FLAG_SIGPATCH_ACTIVE (1u << 7) /* Read-only status: both FS sigpatches are active */
 
 // Custom kaiHEN HEN homebrew commands (matched in civ7-fs-kaihen/kaihen protocol.h)
+#ifndef HEN_CMD_GET_FS_PROCESS
+#define HEN_CMD_GET_FS_PROCESS      27u
+#endif
 #ifndef HEN_CMD_SET_NEXT_PACKAGE
 #define HEN_CMD_SET_NEXT_PACKAGE    28u
 #define HEN_CMD_CLEAR_NEXT_PACKAGE  29u
@@ -55,6 +58,9 @@ typedef enum {
     NupVfsCmd_SetActiveGame = 5,
     // Out: NupVfsActiveGame + B-buf (NUL-terminated SD root path)
     NupVfsCmd_GetActiveGame = 6,
+    // In: 1 copy handle (FS process handle from henGetFilesystemProcess)
+    // Out: u32 sigpatch_active (1 if active, 0 otherwise)
+    NupVfsCmd_GiveFsProcess = 7,
 } NupVfsCmd;
 
 typedef struct {
