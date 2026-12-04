@@ -1363,8 +1363,10 @@ void nupDiagDumpLatestErpt(Handle hen_sm, FsFileSystem* sd) {
                 for (u32 at = 0; at + 24 < got; at++) {
                     if (memcmp(head + at, "ErrorCode", 9) == 0 && (head[at + 9] & 0xE0) == 0xA0) {
                         u32 len = head[at + 9] & 31;
+                        const u32 avail = got - (at + 10);
+                        if (len > avail) len = avail;
                         char code[32] = {};
-                        memcpy(code, head + at + 10, len < 31 ? len : 31);
+                        memcpy(code, head + at + 10, len);
                         if (strncmp(code, "2155-", 5) == 0 || strncmp(code, "2110-", 5) == 0)
                             skip_bg = true;
                         break;
@@ -1409,8 +1411,10 @@ void nupDiagDumpLatestErpt(Handle hen_sm, FsFileSystem* sd) {
                         for (u32 at = 0; at + 24 < (u32)pos; at++) {
                             if (memcmp(buf + at, "ErrorCode", 9) == 0 && (buf[at + 9] & 0xE0) == 0xA0) {
                                 u32 len = buf[at + 9] & 31;
+                                const u32 avail = (u32)pos - (at + 10);
+                                if (len > avail) len = avail;
                                 char code[32] = {};
-                                memcpy(code, buf + at + 10, len < 31 ? len : 31);
+                                memcpy(code, buf + at + 10, len);
                                 const char* desc =
                                     strcmp(code, "2168-0000") == 0 ? " (Illegal Instruction)" :
                                     strcmp(code, "2168-0001") == 0 ? " (Instruction Abort)" :
