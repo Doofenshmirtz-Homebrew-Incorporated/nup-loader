@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "elf_loader.h"
+#include "fixes.h"
 #include "quirks.h"
 #include "hooks.h"
 #include "log.h"
@@ -1064,6 +1065,8 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
 
     // Apply IPS / IPS32 patches matched by NSO Build ID (hdr + 0x40) BEFORE SVC patching
     apply_ips_patches_for_nso(hdr + 0x40, buf + 0x1000, nro_img_sz - 0x1000, fi->name, index);
+    nupFixesApply(g_mod_tid ? g_mod_tid : nup->title_id, fi->name, hdr + 0x40,
+                  buf + 0x1000, nro_img_sz - 0x1000, (u32)(nro_text_sz - 0x1000u));
 
     // Forward the module's header pointers into page 0 of the NRO wrapper so
     // Switch 2 SDK code-segment scans (starting at nro_base) find MOD0 + header2.

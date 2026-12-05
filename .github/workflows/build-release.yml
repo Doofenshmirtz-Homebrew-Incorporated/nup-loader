@@ -35,17 +35,13 @@ jobs:
 
       - name: Pull ounce-devkit image
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/buildcontainer:latest"
+          image="ghcr.io/doofenshmirtz-homebrew-incorporated/buildcontainer:latest"
           docker pull "$image"
           docker tag "$image" ounce-devkit:latest
 
       - name: Build nup-loader.nro and nupvfs.nso
         run: |
-          git clone --depth=1 https://github.com/Doofenshmirtz-Homebrew-Incorporated/okaihen.git /tmp/okaihen
-          docker run --rm -v "$PWD:/src" -v "/tmp/okaihen:/okaihen" -w /src ounce-devkit bash -euo pipefail -c '
-            make -C /okaihen/libkaihen -j"$(nproc)"
-            cp -r /okaihen/libkaihen/include/* /opt/devkitpro/portlibs/switch2/include/
-            cp /okaihen/libkaihen/build/libkaihen.a /okaihen/libkaihen/build/libkaihen_plugin.a /opt/devkitpro/portlibs/switch2/lib/
+          docker run --rm -v "$PWD:/src" -w /src ounce-devkit bash -euo pipefail -c '
             make -j"$(nproc)"
             make -C plugin -j"$(nproc)"
           '

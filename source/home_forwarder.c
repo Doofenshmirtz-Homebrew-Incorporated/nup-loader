@@ -330,7 +330,8 @@ static bool build_pfs0_nca(u64 title_id, u8 content_type,
                            const u8 header_key[32],
                            const u8* donor_code_info,
                            u8** out_nca, size_t* out_sz,
-                           u8 out_sha256[32]) {
+                           u8 out_sha256[32],
+                           u8 out_hdr_hash[32]) {
     const u32 block_sz = 0x10000u;
     const size_t num_blocks = (pfs0_sz + block_sz - 1) / block_sz;
     const size_t hash_tbl_sz = num_blocks * 32;
@@ -384,6 +385,8 @@ static bool build_pfs0_nca(u64 title_id, u8 content_type,
     // section_hashes[0] at +0x280
     sha256CalculateHash(nca + 0x280, fsh, 0x200);
 
+    if (out_hdr_hash)
+        sha256CalculateHash(out_hdr_hash, nca + 0x200, 0x200);
     if (donor_code_info && donor_code_info[0x1a0] != 0)
         stamp_seedsw_cv(nca, donor_code_info);
 
@@ -1238,7 +1241,7 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     size_t prog_pfs0_sz = 0, ctrl_romfs_sz = 0, meta_pfs0_sz = 0;
     u8 *prog_nca = NULL, *ctrl_nca = NULL, *meta_nca = NULL;
     size_t prog_nca_sz = 0, ctrl_nca_sz = 0, meta_nca_sz = 0;
-    u8 prog_sha[32] = {}, ctrl_sha[32] = {}, meta_sha[32] = {};
+    u8 prog_sha[32] = {}, ctrl_sha[32] = {}, meta_sha[32] = {}, prog_hdr_hash[32] = {};
     Result rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
 
     const PfsFile prog_files[2] = {
@@ -1249,7 +1252,7 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
         !build_pfs0(prog_files, 2, &prog_pfs0, &prog_pfs0_sz) ||
         !build_pfs0_nca(entry->title_id, 0, prog_pfs0, prog_pfs0_sz, header_key,
                         have_donor_cv ? donor_code_info : NULL,
-                        &prog_nca, &prog_nca_sz, prog_sha) ||
+                        &prog_nca, &prog_nca_sz, prog_sha, prog_hdr_hash) ||
         !build_control_romfs(nacp, nacp_sz, icon, icon_sz, &ctrl_romfs, &ctrl_romfs_sz) ||
         !build_romfs_nca(entry->title_id, 2, ctrl_romfs, ctrl_romfs_sz, header_key,
                          &ctrl_nca, &ctrl_nca_sz, ctrl_sha)) {
@@ -1283,7 +1286,7 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     const PfsFile meta_files[1] = { { cnmt_name, cnmt, sizeof(cnmt) } };
     if (!build_pfs0(meta_files, 1, &meta_pfs0, &meta_pfs0_sz) ||
         !build_pfs0_nca(entry->title_id, 1, meta_pfs0, meta_pfs0_sz, header_key,
-                        NULL, &meta_nca, &meta_nca_sz, meta_sha)) {
+                        NULL, &meta_nca, &meta_nca_sz, meta_sha, NULL)) {
         set_msg(out_msg, out_msg_sz, "HOME install: Meta NCA build failed");
         goto cleanup;
     }
@@ -1421,6 +1424,18 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
             target_storage == NcmStorageId_SdCard ? "SD" : "Internal",
             ctl_rc, avm_rc, code_rc, (unsigned)code_hd);
 
+    // Write /kaihen/codeinfo/<tid>.bin (SeedSwap 1.5 / kaihen#34 format: 0x20 hdr_hash + 0x1a4 donor_code_info)
+    if (have_donor_cv) {
+        nupRawFsCreateDir(sd, "/kaihen");
+        nupRawFsCreateDir(sd, "/kaihen/codeinfo");
+        char cipath[96];
+        snprintf(cipath, sizeof(cipath), "/kaihen/codeinfo/%016llx.bin", (unsigned long long)entry->title_id);
+        u8 cirec[0x20 + 0x1a4] = {};
+        memcpy(cirec, prog_hdr_hash, 0x20);
+        memcpy(cirec + 0x20, donor_code_info, 0x1a4);
+        sd_write_file(sd, cipath, cirec, sizeof(cirec));
+    }
+
     // Record /kaihen/home/<tid>.txt (game path) and .ids (for clean uninstall)
     nupRawFsCreateDir(sd, "/kaihen");
     nupRawFsCreateDir(sd, "/kaihen/home");
@@ -1511,6 +1526,9 @@ Result homeForwarderRemove(FsFileSystem* sd, u64 title_id,
     }
     free(idbuf);
 
+    char cipath[96];
+    snprintf(cipath, sizeof(cipath), "/kaihen/codeinfo/%016llx.bin", (unsigned long long)title_id);
+    nupRawFsDeleteFile(sd, cipath);
     nupRawFsDeleteFile(sd, tpath);
     nupRawFsDeleteFile(sd, ipath);
     nupRawFsCommit(sd);

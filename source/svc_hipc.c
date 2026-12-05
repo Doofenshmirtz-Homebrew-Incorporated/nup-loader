@@ -537,7 +537,13 @@ static void build_romfs_with_mods(VfsRomfs* dst, const char* rom_root,
                         nupLogf("[mods] RomFS pack disabled by .disabled: '%s/%s'\n", packs_dir, nm);
                         continue;
                     }
-                    snprintf(pnames[pcnt++], sizeof(pnames[0]), "%.63s", nm);
+                    if (strlen(nm) >= sizeof(pnames[0])) {
+                        // A cut name would name a folder that is not there.
+                        nupLogf("[mods] RomFS pack skipped, name over %u chars: '%s/%s'\n",
+                                (unsigned)(sizeof(pnames[0]) - 1), packs_dir, nm);
+                        continue;
+                    }
+                    snprintf(pnames[pcnt++], sizeof(pnames[0]), "%s", nm);
                 }
             }
             serviceClose(&pdir.s);
@@ -2766,7 +2772,14 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         }
         if (type == InfoType_TotalMemorySize || type == InfoType_TotalNonSystemMemorySize) {
             u64 val = 0;
-            const Result rc = svcGetInfo(&val, type, h, sub);
+            // On Switch 1, use TotalNonSystemMemorySize when available so sysres (e.g. 100 MiB)
+            // is excluded alongside g_host_heap_keep + g_compat_heap_reserved; otherwise games
+            // that allocate (total - used) in nninitStartup overshoot by sysres and hit 0x10801.
+            const u32 qtype = (g_caps.target_is_switch1 && type == InfoType_TotalMemorySize)
+                ? InfoType_TotalNonSystemMemorySize : type;
+            Result rc = svcGetInfo(&val, qtype, h, sub);
+            if (R_FAILED(rc) && qtype != type)
+                rc = svcGetInfo(&val, type, h, sub);
             if (R_SUCCEEDED(rc)) {
                 const u64 hide = g_host_heap_keep + (g_caps.target_is_switch1 ? g_compat_heap_reserved : 0ull);
                 val = (val > hide) ? (val - hide) : 0;

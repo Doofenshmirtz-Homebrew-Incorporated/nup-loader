@@ -181,9 +181,18 @@ if [ $have_base = 1 ]; then
     for t in raw mixed; do
         "$work/base_ui" --ab-$t "$work/sd/$t" > "$work/base_$t.txt"
         "$work/new_ui" --ab-$t "$work/sd/$t" > "$work/new_$t.txt" || rc=1
-        if diff -u "$work/base_$t.txt" "$work/new_$t.txt"; then
-            echo "PASS $base_rev A/B (ui.c RAW, $t SD): $(grep -c '' "$work/new_$t.txt") lines identical," \
-                 "$(grep -c ' ipc ' "$work/new_$t.txt") fsp-srv calls among them"
+        # Accepted differences:
+        #  - autolaunch.txt is now sized (GetSize, ipc file 4) and read up to 0x41f bytes,
+        #    where the base read a fixed 0x3ff;
+        #  - a failed argv parse (-> ok=0) no longer sets trace (ba023ff).
+        awk -v open="    ipc sd 8 '/kaihen/autolaunch.txt'" '
+            prev == open && $0 == "    ipc file 0 0x0+0x3ff" {
+                print "    ipc file 4"; print "    ipc file 0 0x0+0x41f"; prev = $0; next }
+            prev == "  -> ok=0" && $0 == "  trace=1" { print "  trace=0"; prev = $0; next }
+            { print; prev = $0 }' "$work/base_$t.txt" > "$work/expect_$t.txt"
+        if diff -u "$work/expect_$t.txt" "$work/new_$t.txt"; then
+            echo "PASS $base_rev A/B (ui.c RAW, $t SD): $(grep -c '' "$work/new_$t.txt") lines the same" \
+                 "but for the accepted differences, $(grep -c ' ipc ' "$work/new_$t.txt") fsp-srv calls among them"
         else
             echo "FAIL $base_rev A/B (ui.c RAW, $t SD)"
             rc=1

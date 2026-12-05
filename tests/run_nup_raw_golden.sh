@@ -67,8 +67,17 @@ cc $cflags -I "$here/host_fs_shim" -I "$src" -o "$work/new_golden" \
 "$work/new_golden" --gen "$work/sd"
 "$work/base_golden" "$work/sd" > "$work/base.txt"
 "$work/new_golden" "$work/sd" > "$work/new.txt" || rc=1
-if diff -u "$work/base.txt" "$work/new.txt"; then
-    echo "PASS $base_rev A/B (nup.c RAW): $(grep -c '' "$work/new.txt") lines identical, $(grep -c '^==' "$work/new.txt") folders"
+# Accepted difference: nupOpenRaw now rejects an empty path (BadInput, archive left zeroed),
+# where the base opened it. Only the "== " (empty path) folder's block changes.
+awk '
+    /^==/ { empty = ($0 == "== ") }
+    empty && $0 == "  open: rc=0x0" { print "  open: rc=0x1759"; next }
+    empty && /^  after (open|close): / { sub(/open=1/, "open=0"); sub(/sd=1/, "sd=0") }
+    empty && $0 ~ /^    read .not_there. \+0 len 4: rc=0x202 / { sub(/rc=0x202/, "rc=0x1759") }
+    { print }' "$work/base.txt" > "$work/expect.txt"
+if diff -u "$work/expect.txt" "$work/new.txt"; then
+    echo "PASS $base_rev A/B (nup.c RAW): $(grep -c '' "$work/new.txt") lines the same but for the" \
+         "accepted empty-path rejection, $(grep -c '^==' "$work/new.txt") folders"
 else
     echo "FAIL $base_rev A/B (nup.c RAW)"
     rc=1
