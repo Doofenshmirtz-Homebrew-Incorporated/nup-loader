@@ -216,6 +216,12 @@ static bool mod_range_ok(const LoadedModule* mod, u64 off, u64 size) {
     return off <= mod->total_size && size <= mod->total_size - off;
 }
 
+// off is an 8-byte aligned u64 slot lying entirely inside the module image
+// (what a relocation target must be: an unaligned u64 access is undefined).
+static bool mod_slot_off_ok(const LoadedModule* mod, u64 off) {
+    return (off & 7u) == 0 && mod_range_ok(mod, off, sizeof(u64));
+}
+
 // off is a 4-byte aligned instruction offset inside .text, which ends at rodata_off.
 static bool mod_text_off_ok(const LoadedModule* mod, u64 off) {
     return off != 0 && (off & 3u) == 0 && off < mod->rodata_off && off < mod->total_size;
@@ -1636,8 +1642,8 @@ static u32 apply_relr(const LoadedModule* mod) {
     for (u64 i = 0; i < count; i++) {
         const u64 entry = mod->relr[i];
         if ((entry & 1) == 0) {
-            if (entry > mod->total_size || mod->total_size - entry < sizeof(u64)) {
-                nupLogf("  WARN RELR target +0x%llx out of range in %s\n",
+            if (!mod_slot_off_ok(mod, entry)) {
+                nupLogf("  WARN RELR target +0x%llx out of range or unaligned in %s\n",
                         (unsigned long long)entry, mod->name);
                 have_where = false;
                 continue;
@@ -1652,8 +1658,8 @@ static u32 apply_relr(const LoadedModule* mod) {
                 if (!(bitmap & 1))
                     continue;
                 const u64 off = where + bit * sizeof(u64);
-                if (off > mod->total_size || mod->total_size - off < sizeof(u64)) {
-                    nupLogf("  WARN RELR target +0x%llx out of range in %s\n",
+                if (!mod_slot_off_ok(mod, off)) {
+                    nupLogf("  WARN RELR target +0x%llx out of range or unaligned in %s\n",
                             (unsigned long long)off, mod->name);
                     continue;
                 }
@@ -1689,8 +1695,7 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
         const u32 type = ELF64_R_TYPE(table[i].r_info);
         const u32 sym_idx = ELF64_R_SYM(table[i].r_info);
         const u64 off = table[i].r_offset;
-        if (off < mod->data_mem_off || off > mod->total_size ||
-            mod->total_size - off < sizeof(u64))
+        if (off < mod->data_mem_off || !mod_slot_off_ok(mod, off))
             continue;
         u64* slot = (u64*)(uintptr_t)(mod->nso_base + off);
 
