@@ -26,7 +26,7 @@
 #include "ui.h"
 #include "vfs_romfs.h"
 
-#define NUP_BUILD_TAG "0325-cap70"
+#define NUP_BUILD_TAG "0325-cap72"
 
 static bool g_romfs_ui_printed = false;
 
