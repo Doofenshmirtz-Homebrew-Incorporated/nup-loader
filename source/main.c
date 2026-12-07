@@ -10,6 +10,7 @@
 #include <kaihen.h>
 
 #include "caps.h"
+#include "compat_alloc.h"
 #include "diag.h"
 #include "elf_loader.h"
 #include "home_forwarder.h"
@@ -25,7 +26,7 @@
 #include "ui.h"
 #include "vfs_romfs.h"
 
-#define NUP_BUILD_TAG "0325-cap62"
+#define NUP_BUILD_TAG "0325-cap72"
 
 static bool g_romfs_ui_printed = false;
 
@@ -692,6 +693,9 @@ static void cb_call_initializers(void) {
     nupLogf("[6/6] nn::init::Start -> callInitializers\n");
     elfRunInitArrays(&g_mods, nupDiagRegisterAbortObservers);
     nupOnBeforeNnMain();
+    // Every module's initializers (sdk DT_INIT sets tpidr_el0) have run: compat may
+    // now allocate through the game's own allocator.
+    nupCompatAllocSetNewReady();
     nupLogf("[6/6] callInitializers done -> entering nnMain\n");
 }
 
@@ -1405,6 +1409,16 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
                 entry->path, exefs_count, g_nup.raw_exefs_root, g_nup.has_romfs ? 1 : 0,
                 g_nup.raw_romfs_root[0] ? g_nup.raw_romfs_root : "none",
                 g_nup.raw_app_root);
+        if (!g_nup.has_romfs) {
+            // Not fatal: some titles ship no RomFS and mods can supply one. A game that
+            // mounts its RomFS will abort with 2002-1002 when neither exists.
+            nupLogf("[!] no romfs folder under %s: a game that mounts its RomFS will abort (2002-1002)\n",
+                    g_nup.raw_root);
+            if (!headless) {
+                printf("  [!] No romfs folder found in %s\n", g_nup.raw_root);
+                consoleUpdate(NULL);
+            }
+        }
     }
 
     nupQuirksLoad(&g_sd, select_title_id(entry));
@@ -1428,6 +1442,13 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
     const u64 sel_tid = select_title_id(entry);
     elfAttachSwitch1Compat(&g_mods, sel_tid, target_stack == NUP_STACK_SWITCH1);
     nupDiagHookRtldExceptionEntry();
+    if (g_quirks.test_fault) {
+        // A working hook logs "!!! EXCEPTION ... far=0x10"; a silent crash report means
+        // CPU faults never reach this process's handler.
+        nupLogf("[diag] test_fault: reading address 0x10 on purpose\n");
+        nupLogFlush();
+        (void)*(volatile u32*)(uintptr_t)0x10;
+    }
     NupRuntimeCapabilities caps = {};
     nupCollectRuntimeCaps(&caps, &g_nup, exefs, exefs_count, &g_mods, sel_tid);
     if (trace_mode) {
@@ -1531,8 +1552,9 @@ static Result launch_nup(const NupEntry* entry, bool headless, bool trace_mode) 
 
     log_host_process_info();
     nupLogSetPersistentHandle(true);
-    nupDiagStartHeartbeat();
+    nupDiagStartHeartbeat(&g_sd, entry->title_id);
     shrink_libnx_heap_for_game();
+    nupDiagLogMemoryMap("after heap shrink");
 
     // Clear libnx's ThreadVars from main thread TLS [0x120..0x200) before handing off
     // to the game's SDK (SDK 16+/19+/20+/22+ expect this area zeroed and use 0x1E0..0x1FF

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "svc_hipc.h"
 #include "caps.h"
+#include "diag.h"
 #include "elf_loader.h"
 #include "log.h"
 #include "nup_romfs.h"
@@ -615,6 +616,9 @@ static VfsRomfs* get_active_romfs(void) {
             build_romfs_with_mods(&g_active_romfs, rom_root,
                                   g_has_rom_overlay ? g_rom_overlay_root : NULL,
                                   g_nup->raw_is_subprogram ? 1 : 0, NULL);
+            if (!g_active_romfs.ready)
+                nupLogf("[mods] RomFS build FAILED for base='%s'%s\n", rom_root,
+                        g_nup->has_romfs ? "" : " (folder missing on SD)");
             return g_active_romfs.ready ? &g_active_romfs : NULL;
         } else if (g_nup && g_nup->is_nup && g_nup->has_romfs) {
             // The archive's update layers are its own parts (nup_romfs.c), so there is no
@@ -2533,6 +2537,18 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         return 1;
     }
 
+    case 0x08: { // svcCreateThread(out_handle: w1, entry: x1, arg: x2, stack_top: x3, prio: w4, core: w5)
+        // Passed through unchanged; only the handle is noted, for the breadcrumb writer.
+        Handle h = INVALID_HANDLE;
+        const Result rc = svcCreateThread(&h, (void*)(uintptr_t)regs[1], (void*)(uintptr_t)regs[2],
+                                          (void*)(uintptr_t)regs[3], (int)regs[4], (int)regs[5]);
+        if (R_SUCCEEDED(rc))
+            nupDiagNoteThreadCreated(h);
+        regs[0] = rc;
+        regs[1] = R_SUCCEEDED(rc) ? h : 0;
+        return 1;
+    }
+
     case 0x15: { // svcCreateTransferMemory(out_handle: w1, addr: x1, size: x2, perm: w3)
         const u64 addr = regs[1];
         const u64 size = regs[2];
@@ -2584,6 +2600,8 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
         const Result rc = svcCloseHandle(h);
         session_forget_locked(h);
         nupSpinUnlock(&g_svc_lock);
+        if (R_SUCCEEDED(rc))
+            nupDiagNoteHandleClosed(h);
         regs[0] = rc;
         return 1;
     }
@@ -2830,7 +2848,27 @@ int nupSvcDispatch(u64* regs, u32 svc_num) {
                 return 1;
             }
         }
-        return 0;
+        // Done here rather than passed through so large and failed mappings are logged:
+        // a failed mapping the game ignores ends as a Data Abort on the unmapped range.
+        const Result rc = svcMapPhysicalMemory((void*)(uintptr_t)regs[0], (size_t)size);
+        static volatile u32 s_big_logs = 0, s_fail_logs = 0;
+        const bool log_it = R_FAILED(rc)
+            ? __atomic_fetch_add(&s_fail_logs, 1, __ATOMIC_RELAXED) < 32
+            : (size >= 0x1000000ull && __atomic_fetch_add(&s_big_logs, 1, __ATOMIC_RELAXED) < 16);
+        if (log_it) {
+            u64 used = 0, sys_used = 0, sys_tot = 0;
+            svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+            svcGetInfo(&sys_used, InfoType_SystemResourceSizeUsed, CUR_PROCESS_HANDLE, 0);
+            svcGetInfo(&sys_tot, InfoType_SystemResourceSizeTotal, CUR_PROCESS_HANDLE, 0);
+            nupLogf("[svc-mem] MapPhysicalMemory(0x%llx, 0x%llx) -> 0x%x (used=0x%llx sysres=0x%llx/0x%llx)\n",
+                    (unsigned long long)regs[0], (unsigned long long)size, rc,
+                    (unsigned long long)used, (unsigned long long)sys_used, (unsigned long long)sys_tot);
+        }
+        static volatile u32 s_fail_maps = 0;
+        if (R_FAILED(rc) && __atomic_fetch_add(&s_fail_maps, 1, __ATOMIC_RELAXED) == 0)
+            nupDiagLogMemoryMap("at first failed MapPhysicalMemory");
+        regs[0] = rc;
+        return 1;
     }
 
     default:

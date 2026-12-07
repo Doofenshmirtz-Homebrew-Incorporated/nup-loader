@@ -118,8 +118,8 @@ nup_svc_entry:
     // entries are `mov w0, #0x4201; ret` and never trap. 0x4201 = KernelError NotImplemented
     // (MAKERESULT(1, 33)). They are unreachable: the blr above is the only way in, its id
     // is the x16 saved at entry, and the only callers are the thunks elf_loader.c writes,
-    // which set it with `mov w16, #imm` for the 8 ids should_patch_svc() admits:
-    // 0x01 0x16 0x18 0x1F 0x21 0x22 0x29 0x2C.
+    // which set it with `mov w16, #imm` for the ids should_patch_svc() admits:
+    // 0x01 0x08 0x15 0x16 0x18 0x1F 0x21 0x22 0x23 0x29 0x2C.
     .balign 8
     .global nup_svc_stubs
 nup_svc_stubs:

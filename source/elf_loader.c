@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "elf_loader.h"
 #include "fixes.h"
+#include "compat_alloc.h"
+#include "diag.h"
 #include "quirks.h"
 #include "hooks.h"
 #include "log.h"
@@ -366,13 +368,14 @@ u32 elfGetSdkSvc29Off(void) {
     return g_sdk_svc29_off;
 }
 
-// Patch ONLY the 9 SVCs that nupSvcDispatch actually intercepts.
+// Patch ONLY the SVCs that nupSvcDispatch actually intercepts.
 // Leaving all other SVCs (e.g. svcReturnFromException, svcBreak, svcArbitrateLock,
 // svcQueryMemory, svcExitThread, Switch 2 extended SVCs) untouched keeps them
 // 100% native with zero thunk overhead and zero risk to exception/thread handling.
 static bool should_patch_svc(u32 imm) {
     switch (imm) {
     case 0x01u: // svcSetHeapSize
+    case 0x08u: // svcCreateThread (handle noted for the breadcrumb writer, diag.h)
     case 0x15u: // svcCreateTransferMemory (quirk-gated)
         return imm != 0x15u || g_quirks.tmem_reserve_mb > 0;
     case 0x16u: // svcCloseHandle
@@ -389,28 +392,26 @@ static bool should_patch_svc(u32 imm) {
     }
 }
 
-static bool patch_nso_svcs(u8* buf, u32 text_sz, u32 ro_off, const char* name) {
-    const u64 shift = 0x1000ull;
-    u32 count = 0;
+#define NSO_SVC_THUNK_PAD 0x1000u
 
+static u32 count_nso_svcs(const u8* text, u32 text_sz) {
+    u32 count = 0;
     for (u32 off = 0; off + 4 <= text_sz; off += 4) {
         u32 w = 0;
-        memcpy(&w, buf + shift + off, 4);
-        if ((w & 0xFFE0001Fu) != 0xD4000001u)
-            continue;
-        const u32 imm = (w >> 5) & 0xFFFFu;
-        if (!should_patch_svc(imm))
-            continue;
-        count++;
+        memcpy(&w, text + off, 4);
+        if ((w & 0xFFE0001Fu) == 0xD4000001u && should_patch_svc((w >> 5) & 0xFFFFu))
+            count++;
     }
+    return count;
+}
 
-    if (count == 0)
-        return true;
+static u64 nso_svc_thunk_need(u32 count) {
+    return (u64)count * 24ull + 8ull;
+}
 
-    // ldr:ro maps NRO page 0 ([0..0x1000)) as R-- (Perm_R, non-executable) and
-    // [0x1000..0x1000+ro_off) as R-X (Perm_R|Perm_X). Place all SVC thunks +
-    // entry literal inside the trailing executable slack of .text before ro_off.
-    const u64 need = (u64)count * 24ull + 8ull;
+// Start of the trailing executable slack of .text (before ro_off) that holds `need`
+// bytes of thunks, or 0 when it is too small. `shift` is the module's offset in buf.
+static u64 nso_svc_trailing_base(const u8* buf, u64 shift, u32 text_sz, u32 ro_off, u64 need) {
     u64 thunk_base = (shift + (u64)text_sz + 7ull) & ~7ull;
     if (thunk_base + need > shift + (u64)ro_off) {
         // text_sz was page-aligned to ro_off: scan backwards for trailing zero padding
@@ -424,14 +425,29 @@ static bool patch_nso_svcs(u8* buf, u32 text_sz, u32 ro_off, const char* name) {
         }
         thunk_base = (code_end + 16ull + 7ull) & ~7ull;
     }
-    const u64 lit = thunk_base + (u64)count * 24ull;
-    if (lit + 8ull > shift + (u64)ro_off) {
-        nupLogf("[svc-patch] %s: %u SVC(s) need %lluB but only %lluB slack in .text (ts=0x%x rm=0x%x)\n",
-                name, count, (unsigned long long)need,
-                (unsigned long long)(shift + (u64)ro_off > thunk_base ? (shift + (u64)ro_off - thunk_base) : 0ull),
-                text_sz, ro_off);
+    return thunk_base + need <= shift + (u64)ro_off ? thunk_base : 0;
+}
+
+// `shift` is where the module starts in buf. ldr:ro maps NRO page 0 ([0..0x1000)) as
+// R-- and [0x1000..shift+ro_off) as R-X. When shift > 0x1000 the loader inserted an
+// executable pad page [0x1000..shift) for the thunks, because .text had too little
+// trailing slack; otherwise the thunks + entry literal go in that slack.
+static bool patch_nso_svcs(u8* buf, u64 shift, u32 text_sz, u32 ro_off, const char* name) {
+    const u32 count = count_nso_svcs(buf + shift, text_sz);
+    if (count == 0)
+        return true;
+
+    const u64 need = nso_svc_thunk_need(count);
+    const u64 thunk_base = shift > 0x1000ull
+        ? (need <= shift - 0x1000ull ? 0x1000ull : 0ull)
+        : nso_svc_trailing_base(buf, shift, text_sz, ro_off, need);
+    if (!thunk_base) {
+        nupLogf("[svc-patch] %s: %u SVC(s) need %lluB, no room for thunks (ts=0x%x rm=0x%x pad=0x%llx)\n",
+                name, count, (unsigned long long)need, text_sz, ro_off,
+                (unsigned long long)(shift - 0x1000ull));
         return false;
     }
+    const u64 lit = thunk_base + (u64)count * 24ull;
     // The first thunk's `ldr x30, literal` is the farthest from the literal and its
     // imm19 only reaches below +1 MiB; past that the offset would spill into other bits.
     if (lit - (thunk_base + 8ull) >= 0x100000ull) {
@@ -484,8 +500,8 @@ static bool patch_nso_svcs(u8* buf, u32 text_sz, u32 ro_off, const char* name) {
     const u64 entry_addr = (u64)(uintptr_t)nup_svc_entry;
     memcpy(buf + lit, &entry_addr, 8);
 
-    nupLogf("[svc-patch] %s: patched %u SVC site(s) (thunks=nso+0x%llx entry=%p):%s\n",
-            name, count, (unsigned long long)(thunk_base - shift), (void*)(uintptr_t)entry_addr, sites_log);
+    nupLogf("[svc-patch] %s: patched %u SVC site(s) (thunks=nro+0x%llx entry=%p):%s\n",
+            name, count, (unsigned long long)thunk_base, (void*)(uintptr_t)entry_addr, sites_log);
     return true;
 }
 
@@ -977,36 +993,18 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
     const u64 ro_seg_sz = dm - rm;
     const u64 data_seg_sz = page_align(ds);
     const u64 bss_seg_sz = page_align(bss);
-    const u64 nro_img_sz = 0x1000 + text_seg_sz + ro_seg_sz + data_seg_sz;
+    // Module image at +0x1000 behind the NRO header page. One spare page is allocated
+    // so the SVC thunks can get their own executable page in front of the module
+    // when .text has too little trailing slack (see patch_nso_svcs).
+    u64 nro_img_sz = 0x1000 + text_seg_sz + ro_seg_sz + data_seg_sz;
+    const u64 buf_sz = nro_img_sz + NSO_SVC_THUNK_PAD;
 
-    u8* buf = (u8*)memalign(0x1000, (size_t)nro_img_sz);
+    u8* buf = (u8*)memalign(0x1000, (size_t)buf_sz);
     if (!buf) {
         if (has_ov) serviceClose(&ov_file.s);
         return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     }
-    memset(buf, 0, (size_t)nro_img_sz);
-
-    memcpy(buf + 0x10, "NRO0", 4);
-    const u32 nro_size_u32 = (u32)nro_img_sz;
-    const u32 nro_flags_u32 = 1;
-    const u32 nro_text_off = 0;
-    const u32 nro_text_sz = (u32)(0x1000 + text_seg_sz);
-    const u32 nro_ro_off = nro_text_sz;
-    const u32 nro_ro_sz = (u32)ro_seg_sz;
-    const u32 nro_data_off = nro_ro_off + nro_ro_sz;
-    const u32 nro_data_sz = (u32)data_seg_sz;
-    const u32 nro_bss_sz = (u32)bss_seg_sz;
-    memcpy(buf + 0x18, &nro_size_u32, 4);
-    memcpy(buf + 0x1c, &nro_flags_u32, 4);
-    memcpy(buf + 0x20, &nro_text_off, 4);
-    memcpy(buf + 0x24, &nro_text_sz, 4);
-    memcpy(buf + 0x28, &nro_ro_off, 4);
-    memcpy(buf + 0x2c, &nro_ro_sz, 4);
-    memcpy(buf + 0x30, &nro_data_off, 4);
-    memcpy(buf + 0x34, &nro_data_sz, 4);
-    memcpy(buf + 0x38, &nro_bss_sz, 4);
-    memcpy(buf + 0x40, hdr + 0x40, 32);
-    buf[0x5f] ^= (u8)(index + 0xa5);
+    memset(buf, 0, (size_t)buf_sz);
 
     const bool is_zbic = (flags & 0x80u) != 0;
     const u32 foffs[3] = {tf, rf, df};
@@ -1068,20 +1066,60 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
     // Apply IPS / IPS32 patches matched by NSO Build ID (hdr + 0x40) BEFORE SVC patching
     apply_ips_patches_for_nso(hdr + 0x40, buf + 0x1000, nro_img_sz - 0x1000, fi->name, index);
     nupFixesApply(g_mod_tid ? g_mod_tid : nup->title_id, fi->name, hdr + 0x40,
-                  buf + 0x1000, nro_img_sz - 0x1000, (u32)(nro_text_sz - 0x1000u));
+                  buf + 0x1000, nro_img_sz - 0x1000, (u32)text_seg_sz);
+
+    // Not enough trailing .text slack for the SVC thunks: move the module up one page
+    // so the thunks get an executable page between the header page and the module.
+    // The module's own layout (text/ro/data offsets) is unchanged.
+    u64 mod_off = 0x1000;
+    if (map_executable) {
+        const u32 svc_count = count_nso_svcs(buf + mod_off, ts);
+        const u64 need = nso_svc_thunk_need(svc_count);
+        if (svc_count && need <= NSO_SVC_THUNK_PAD &&
+            !nso_svc_trailing_base(buf, mod_off, ts, rm, need)) {
+            memmove(buf + mod_off + NSO_SVC_THUNK_PAD, buf + mod_off, (size_t)(nro_img_sz - mod_off));
+            memset(buf + mod_off, 0, NSO_SVC_THUNK_PAD);
+            mod_off += NSO_SVC_THUNK_PAD;
+            nro_img_sz += NSO_SVC_THUNK_PAD;
+            nupLogf("[svc-patch] %s: .text slack too small for %u SVC thunk(s); using a pad page before the module\n",
+                    fi->name, svc_count);
+        }
+    }
+
+    memcpy(buf + 0x10, "NRO0", 4);
+    const u32 nro_size_u32 = (u32)nro_img_sz;
+    const u32 nro_flags_u32 = 1;
+    const u32 nro_text_off = 0;
+    const u32 nro_text_sz = (u32)(mod_off + text_seg_sz);
+    const u32 nro_ro_off = nro_text_sz;
+    const u32 nro_ro_sz = (u32)ro_seg_sz;
+    const u32 nro_data_off = nro_ro_off + nro_ro_sz;
+    const u32 nro_data_sz = (u32)data_seg_sz;
+    const u32 nro_bss_sz = (u32)bss_seg_sz;
+    memcpy(buf + 0x18, &nro_size_u32, 4);
+    memcpy(buf + 0x1c, &nro_flags_u32, 4);
+    memcpy(buf + 0x20, &nro_text_off, 4);
+    memcpy(buf + 0x24, &nro_text_sz, 4);
+    memcpy(buf + 0x28, &nro_ro_off, 4);
+    memcpy(buf + 0x2c, &nro_ro_sz, 4);
+    memcpy(buf + 0x30, &nro_data_off, 4);
+    memcpy(buf + 0x34, &nro_data_sz, 4);
+    memcpy(buf + 0x38, &nro_bss_sz, 4);
+    memcpy(buf + 0x40, hdr + 0x40, 32);
+    buf[0x5f] ^= (u8)(index + 0xa5);
 
     // Forward the module's header pointers into page 0 of the NRO wrapper so
     // Switch 2 SDK code-segment scans (starting at nro_base) find MOD0 + header2.
     {
         u32* w = (u32*)buf;
-        const u32* first = (const u32*)(buf + 0x1000);
+        const u32* first = (const u32*)(buf + mod_off);
         w[0] = first[0];
-        w[1] = first[1] ? (0x1000u + first[1]) : 0;
-        w[2] = first[2] ? (0x1000u + first[2]) : 0;
+        w[1] = first[1] ? ((u32)mod_off + first[1]) : 0;
+        w[2] = first[2] ? ((u32)mod_off + first[2]) : 0;
     }
 
     if (map_executable) {
-        if (!patch_nso_svcs(buf, ts, rm, fi->name)) {
+        if (!patch_nso_svcs(buf, mod_off, ts, rm, fi->name)) {
             free(buf);
             return MAKERESULT(Module_Libnx, LibnxError_BadInput);
         }
@@ -1106,16 +1144,16 @@ static Result load_one_nso_ex(NupArchive* nup, const NupFileInfo* fi, u32 index,
         }
 
         out->nro_base = nro_base;
-        out->nso_base = nro_base + 0x1000;
+        out->nso_base = nro_base + mod_off;
         out->src_buf = buf;
-        out->src_size = nro_img_sz;
+        out->src_size = buf_sz;
         out->bss_buf = bss_buf;
         out->bss_size = bss_buf ? bss_seg_sz : 0;
     } else {
         out->nro_base = 0;
         out->nso_base = (u64)(uintptr_t)(buf + 0x1000);
         out->src_buf = buf;
-        out->src_size = nro_img_sz;
+        out->src_size = buf_sz;
         out->bss_buf = NULL;
         out->bss_size = 0;
     }
@@ -1492,6 +1530,40 @@ static void unresolved_plt_stub(void) {
     svcBreak(BreakReason_Panic, caller, 0);
 }
 
+// Writes a host compat module's text+rodata (where its dynsym/dynstr live) to the SD card,
+// so its code can be disassembled off the console. Copied through a heap buffer: the
+// fs service is not handed the code mapping directly.
+static void dump_compat_image(const LoadedModule* mod) {
+    if (!g_mod_sd || !mod->data_mem_off)
+        return;
+    char path[64];
+    snprintf(path, sizeof(path), "/kaihen/traces/%s.bin", mod->name);
+    fsFsCreateDirectory(g_mod_sd, "/kaihen/traces");
+    fsFsDeleteFile(g_mod_sd, path);
+    const u64 size = mod->data_mem_off;
+    FsFile f = {};
+    u8* chunk = (u8*)malloc(0x40000);
+    Result rc = chunk ? fsFsCreateFile(g_mod_sd, path, 0, 0) : MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    if (R_SUCCEEDED(rc))
+        rc = nupRawFsOpenFile(g_mod_sd, path, FsOpenMode_Write | FsOpenMode_Append, &f);
+    u64 done = 0;
+    while (R_SUCCEEDED(rc) && done < size) {
+        const u64 n = size - done < 0x40000 ? size - done : 0x40000;
+        memcpy(chunk, (const void*)(uintptr_t)(mod->nso_base + done), (size_t)n);
+        rc = nupRawFileWrite(&f, (s64)done, chunk, n, FsWriteOption_None);
+        done += n;
+    }
+    if (f.s.session) {
+        nupRawFileFlush(&f);
+        serviceClose(&f.s);
+    }
+    nupRawFsCommit(g_mod_sd);
+    free(chunk);
+    nupLogf("[compat] dump %s -> %s: %llu/%llu bytes rc=0x%x (base=%016llx rodata_off=0x%llx mod0_off=0x%llx)\n",
+            mod->name, path, (unsigned long long)done, (unsigned long long)size, rc,
+            (unsigned long long)mod->nso_base, (unsigned long long)mod->rodata_off, (unsigned long long)mod->mod0_off);
+}
+
 bool elfAttachSwitch1Compat(ModuleSet* set, u64 target_tid, bool target_is_switch1) {
     if (!set || !target_is_switch1)
         return false;
@@ -1603,20 +1675,27 @@ bool elfAttachSwitch1Compat(ModuleSet* set, u64 target_tid, bool target_is_switc
         }
     }
 
+    if (g_quirks.dump_compat) {
+        if (got_c1) dump_compat_image(&compat1);
+        if (got_c2) dump_compat_image(&compat2);
+    }
     if (!got_c1 || !got_c2 || set->count + 2 > MAX_LOADED_MODULES) {
         nupLogf("[compat] attach incomplete: got_c1=%d got_c2=%d count=%u\n",
                 got_c1 ? 1 : 0, got_c2 ? 1 : 0, set->count);
         return false;
     }
 
-    // Insert [compat1, compat2] immediately before sdk so:
-    //  - symbol lookup order is: main -> subsdk* -> compat1 -> compat2 -> sdk
-    //  - init order (reverse) is: sdk -> compat2 -> compat1 -> subsdk* -> main
-    u32 ins = set->count;
-    if (ins > 0 && strcmp(set->mods[ins - 1].name, "sdk") == 0) {
-        ins--;
-        set->mods[ins + 2] = set->mods[ins];
-    }
+    // Insert [compat1, compat2] right after main, so symbol lookup order is
+    // main -> compat1 -> compat2 -> subsdk* -> sdk. compat2 re-implements whole Switch 1
+    // libraries under their own names (EGL/GL: 2834 of YouTube's subsdk1 symbols, the
+    // movie library in subsdk0); behind the game's subsdks those copies were never used
+    // and games ran their Switch 1 GL drivers directly (YouTube: Data Abort in subsdk1
+    // under eglMakeCurrent). main stays first: it shares only per-module linker names
+    // (end, _init, _fini) with compat1/compat2. compat ctors run separately, so the
+    // reverse-order DT_INIT pass (which skips compat modules) is unaffected.
+    u32 ins = (set->count > 0 && strcmp(set->mods[0].name, "main") == 0) ? 1u : 0u;
+    for (u32 m = set->count; m > ins; m--)
+        set->mods[m + 1] = set->mods[m - 1];
     set->mods[ins] = compat1;
     set->mods[ins + 1] = compat2;
     set->count += 2;
@@ -1741,6 +1820,16 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
                 addr = mod->nso_base + sym->st_value;
             } else {
                 addr = is_c1_undef ? elfFindSymbolSkipCompat1(set, name) : elfFindSymbol(set, name);
+                if ((mod->is_compat || strcmp(mod->name, "sdk") == 0) && sym->st_shndx == 0) {
+                    // Early allocations go to the loader heap until the game's allocator
+                    // is up (compat_alloc.h). The sdk's own malloc imports count too:
+                    // compat reaches the game's malloc through them (newlocale).
+                    const u64 shim = nupCompatAllocBind(name, addr);
+                    if (shim) {
+                        addr = shim;
+                        was_hooked = true;
+                    }
+                }
                 if (!addr && sym->st_shndx != 0)
                     addr = mod->nso_base + sym->st_value;
                 if (!addr) {
@@ -1774,6 +1863,19 @@ static void apply_rela_table(const ModuleSet* set, const LoadedModule* mod,
                 }
                 const bool is_func_reloc = (type == R_AARCH64_JUMP_SLOT) ||
                     (type == R_AARCH64_GLOB_DAT && (sym->st_info & 0xf) == 2 /* STT_FUNC */);
+                // A compat module's import (malloc/operator new overrides, stdin, ...) bound
+                // to a game module runs before that game's ctors have initialised it.
+                if (mod->is_compat && !was_hooked && addr && sym->st_shndx == 0) {
+                    for (u32 m = 0; m < set->count; m++) {
+                        const LoadedModule* d = &set->mods[m];
+                        if (d->is_compat || strcmp(d->name, "sdk") == 0 ||
+                            addr < d->nso_base || addr >= d->nso_base + d->total_size)
+                            continue;
+                        nupLogf("[compat] %s %s import '%s' bound to game module %s+0x%llx\n",
+                                mod->name, is_func_reloc ? "func" : "data", name, d->name, (unsigned long long)(addr - d->nso_base));
+                        break;
+                    }
+                }
                 if (is_func_reloc && !was_hooked && addr &&
                     nupTraceIsEnabled() && strcmp(mod->name, "sdk") != 0) {
                     const u64 tramp = nupTraceWrapPlt(mod->name, name, addr);
@@ -2707,6 +2809,11 @@ void elfRunCompatInitArrays(ModuleSet* set) {
                             mod->name, (unsigned long long)i, (unsigned long long)fn_addr);
                     continue;
                 }
+                // Name the constructor before running it, as elfRunInitArrays does.
+                nupLogf("  %s ctor[%llu]=%s+0x%llx\n", mod->name, (unsigned long long)i,
+                        mod->name, (unsigned long long)(fn_addr - mod->nso_base));
+                if (g_quirks.core_ctor_set && g_quirks.core_ctor == i && strcmp(mod->name, "compat2") == 0)
+                    nupDiagCoreSnapshot(g_mod_sd, "/kaihen/traces/core.bin", fn_addr);
                 ((void (*)(void))(uintptr_t)fn_addr)();
             }
             u64 used_now = 0;

@@ -3,10 +3,12 @@
 #include "quirks.h"
 #include "elf_loader.h"
 #include "log.h"
+#include "nup.h"
 #include "trace.h"
 
 #include <stdalign.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern ModuleSet g_mods;
@@ -120,25 +122,47 @@ static void dump_hex_bytes(const char* label, u64 addr, size_t len) {
     }
 }
 
+// Walks the faulting thread's frame-pointer chain from an exception context.
+static void log_exception_backtrace(u64 fp_addr) {
+    for (int i = 0; i < 16 && fp_addr && (fp_addr & 7ULL) == 0; i++) {
+        if (!is_readable_addr(fp_addr, 16)) break;
+        const u64* fpp = (const u64*)(uintptr_t)fp_addr;
+        u64 next_fp = fpp[0];
+        u64 ret_lr = nupStripCodePac(fpp[1]);
+        char bt_s[64];
+        nupFmtAddrMod(ret_lr, bt_s, sizeof(bt_s));
+        u64 soff = 0;
+        const char* sym = elfAddrToSymbol(&g_mods, ret_lr >= 4 ? ret_lr - 4 : ret_lr, &soff);
+        if (sym)
+            nupLogf("  ex_bt[%d] %016llx (%s) %s+0x%llx\n", i, (unsigned long long)ret_lr, bt_s, sym, (unsigned long long)(soff + 4));
+        else
+            nupLogf("  ex_bt[%d] %016llx (%s)\n", i, (unsigned long long)ret_lr, bt_s);
+        if (!next_fp || next_fp <= fp_addr || (next_fp - fp_addr) > 0x100000ULL) break;
+        fp_addr = next_fp;
+    }
+}
+
 void __libnx_exception_handler(ThreadExceptionDump* ctx) {
     char pc_s[64], lr_s[64];
     nupFmtAddrMod(ctx->pc.x, pc_s, sizeof(pc_s));
     nupFmtAddrMod(ctx->lr.x, lr_s, sizeof(lr_s));
-    nupLogf("!!! EXCEPTION: desc=0x%x pc=%s lr=%s sp=0x%llx far=0x%llx esr=0x%x\n",
-            ctx->error_desc, pc_s, lr_s,
-            (unsigned long long)ctx->sp.x,
-            (unsigned long long)ctx->far.x,
-            ctx->esr);
-    nupLogf("  x0=%016llx x1=%016llx x2=%016llx x3=%016llx\n",
-            (unsigned long long)ctx->cpu_gprs[0].x,
-            (unsigned long long)ctx->cpu_gprs[1].x,
-            (unsigned long long)ctx->cpu_gprs[2].x,
-            (unsigned long long)ctx->cpu_gprs[3].x);
-    nupLogf("  x4=%016llx x5=%016llx x6=%016llx x7=%016llx\n",
-            (unsigned long long)ctx->cpu_gprs[4].x,
-            (unsigned long long)ctx->cpu_gprs[5].x,
-            (unsigned long long)ctx->cpu_gprs[6].x,
-            (unsigned long long)ctx->cpu_gprs[7].x);
+    u64 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    nupLogf("!!! EXCEPTION: tid=%llu desc=0x%x pc=%s lr=%s sp=0x%llx fp=0x%llx far=0x%llx esr=0x%x\n",
+            (unsigned long long)tid, ctx->error_desc, pc_s, lr_s,
+            (unsigned long long)ctx->sp.x, (unsigned long long)ctx->fp.x,
+            (unsigned long long)ctx->far.x, ctx->esr);
+    u64 soff = 0;
+    const char* sym = elfAddrToSymbol(&g_mods, ctx->pc.x, &soff);
+    if (sym)
+        nupLogf("  pc in %s+0x%llx\n", sym, (unsigned long long)soff);
+    for (int r = 0; r < 28; r += 4)
+        nupLogf("  x%d=%016llx x%d=%016llx x%d=%016llx x%d=%016llx\n",
+                r, (unsigned long long)ctx->cpu_gprs[r].x,
+                r + 1, (unsigned long long)ctx->cpu_gprs[r + 1].x,
+                r + 2, (unsigned long long)ctx->cpu_gprs[r + 2].x,
+                r + 3, (unsigned long long)ctx->cpu_gprs[r + 3].x);
+    log_exception_backtrace(ctx->fp.x);
     nupTraceDumpRecent("LIBNX EXCEPTION", 64);
     nupLogClose();
 }
@@ -173,23 +197,7 @@ static void on_sdk_user_exception(void* info) {
     nupLogf("  x8=%016llx x9=%016llx x19=%016llx x20=%016llx\n",
             (unsigned long long)q[9], (unsigned long long)q[10],
             (unsigned long long)q[20], (unsigned long long)q[21]);
-    u64 fp_addr = fp;
-    for (int i = 0; i < 16 && fp_addr && (fp_addr & 7ULL) == 0; i++) {
-        if (!is_readable_addr(fp_addr, 16)) break;
-        const u64* fpp = (const u64*)(uintptr_t)fp_addr;
-        u64 next_fp = fpp[0];
-        u64 ret_lr = nupStripCodePac(fpp[1]);
-        char bt_s[64];
-        nupFmtAddrMod(ret_lr, bt_s, sizeof(bt_s));
-        u64 soff = 0;
-        const char* sym = elfAddrToSymbol(&g_mods, ret_lr >= 4 ? ret_lr - 4 : ret_lr, &soff);
-        if (sym)
-            nupLogf("  ex_bt[%d] %016llx (%s) %s+0x%llx\n", i, (unsigned long long)ret_lr, bt_s, sym, (unsigned long long)(soff + 4));
-        else
-            nupLogf("  ex_bt[%d] %016llx (%s)\n", i, (unsigned long long)ret_lr, bt_s);
-        if (!next_fp || next_fp <= fp_addr || (next_fp - fp_addr) > 0x100000ULL) break;
-        fp_addr = next_fp;
-    }
+    log_exception_backtrace(fp);
     nupTraceDumpRecent("SDK USER EXCEPTION", 64);
     nupLogFlush();
 }
@@ -972,6 +980,7 @@ static u64 find_rtld_exception_slot(u64 base, u64 size) {
 }
 
 void nupDiagHookRtldExceptionEntry(void) {
+    u32 hooked = 0;
     u64 addr = 0;
     for (int iter = 0; iter < 1024; iter++) {
         MemoryInfo mi = {};
@@ -1000,7 +1009,11 @@ void nupDiagHookRtldExceptionEntry(void) {
                 (unsigned long long)mi.addr, (unsigned long long)slot,
                 (unsigned long long)old, (unsigned long long)*p,
                 g_quirks.hbl_exc_hook ? "sp-safe libnx entry" : "libnx entry");
+        hooked++;
     }
+    if (!hooked)
+        nupLogf("[diag] no rtld exception entry hooked: CPU faults will not be logged%s\n",
+                g_quirks.hbl_exc_hook ? "" : " (try hbl_exc_hook=1 in /kaihen/config/quirks/<tid>.ini)");
 }
 
 void nupDiagRegisterAbortObservers(void) {
@@ -1157,6 +1170,214 @@ static void log_heartbeat_stats(u32 sec) {
     }
 }
 
+// --- Memory map ---
+
+void nupDiagLogMemoryMap(const char* tag) {
+    static const char* const k_names[0x18] = {
+        "Unmapped", "Io", "Normal", "CodeStatic", "CodeMutable", "Heap", "SharedMem",
+        "WeirdMapped", "ModuleCodeStatic", "ModuleCodeMutable", "IpcBuffer0", "MappedMemory",
+        "ThreadLocal", "TransferMemIsolated", "TransferMem", "ProcessMem", "Reserved",
+        "IpcBuffer1", "IpcBuffer3", "KernelStack", "CodeReadOnly", "CodeWritable", "Coverage",
+        "Insecure"};
+    enum { TOP = 16 };
+    u64 by_type[0x18] = {};
+    u32 cnt_type[0x18] = {};
+    MemoryInfo top[TOP] = {};
+    u64 addr = 0;
+    for (u32 iter = 0; iter < 0x10000; iter++) {
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) || mi.size == 0 || mi.addr + mi.size <= addr)
+            break;
+        addr = mi.addr + mi.size;
+        const u32 t = mi.type & 0xff;
+        if (t == MemType_Unmapped || t == MemType_Reserved || t >= 0x18)
+            continue;
+        by_type[t] += mi.size;
+        cnt_type[t]++;
+        for (u32 k = 0; k < TOP; k++) {
+            if (mi.size > top[k].size) {
+                memmove(&top[k + 1], &top[k], (TOP - 1 - k) * sizeof(top[0]));
+                top[k] = mi;
+                break;
+            }
+        }
+    }
+    u64 used = 0, total = 0;
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    nupLogBufferedf("[memmap] %s: used=0x%llx total=0x%llx (mapped sizes by type; aliases of heap count twice)\n",
+            tag, (unsigned long long)used, (unsigned long long)total);
+    for (u32 t = 0; t < 0x18; t++) {
+        if (by_type[t])
+            nupLogBufferedf("[memmap]   %-19s 0x%llx in %u region(s)\n", k_names[t],
+                    (unsigned long long)by_type[t], cnt_type[t]);
+    }
+    {
+        // The calling thread's stack (at handoff: the main thread the game will run on).
+        const u64 sp = (u64)(uintptr_t)__builtin_frame_address(0);
+        MemoryInfo si = {};
+        u32 pi = 0;
+        if (R_SUCCEEDED(svcQueryMemory(&si, &pi, sp)))
+            nupLogBufferedf("[memmap]   this thread's stack: sp=0x%llx in 0x%llx size=0x%llx type=0x%x (0x%llx bytes below sp)\n",
+                    (unsigned long long)sp, (unsigned long long)si.addr, (unsigned long long)si.size,
+                    si.type & 0xff, (unsigned long long)(sp - si.addr));
+    }
+    for (u32 k = 0; k < TOP && top[k].size; k++) {
+        char mod_s[48];
+        nupFmtAddrMod(top[k].addr, mod_s, sizeof(mod_s));
+        nupLogBufferedf("[memmap]   #%-2u 0x%010llx size=0x%llx %s perm=%u attr=0x%x (%s)\n", k,
+                (unsigned long long)top[k].addr, (unsigned long long)top[k].size,
+                (top[k].type & 0xff) < 0x18 ? k_names[top[k].type & 0xff] : "?", top[k].perm,
+                top[k].attr, mod_s);
+    }
+}
+
+// --- Game thread registry and breadcrumbs ---
+
+#define MAX_GAME_THREADS 96
+static volatile Handle g_game_threads[MAX_GAME_THREADS];
+
+void nupDiagNoteThreadCreated(Handle h) {
+    for (u32 i = 0; i < MAX_GAME_THREADS; i++) {
+        Handle expect = 0;
+        if (__atomic_compare_exchange_n(&g_game_threads[i], &expect, h, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
+}
+
+void nupDiagNoteHandleClosed(Handle h) {
+    for (u32 i = 0; i < MAX_GAME_THREADS; i++) {
+        Handle expect = h;
+        if (__atomic_compare_exchange_n(&g_game_threads[i], &expect, 0, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
+}
+
+#define CRUMB_FRAMES 10
+#define CRUMB_FILE_SIZE 0x8000u
+
+typedef struct {
+    Handle h;
+    u64 tid;
+    u64 pc, lr, sp, fp;
+    u64 x[4];
+    u64 frames[CRUMB_FRAMES];
+    u32 nframes;
+} CrumbThread;
+
+static FsFileSystem* g_crumb_sd = NULL;
+static char g_crumb_path[0x60];
+static bool g_crumb_on = false;
+static u32 g_crumb_seq = 0;
+static CrumbThread g_crumb_thr[MAX_GAME_THREADS + 1];
+static char g_crumb_buf[CRUMB_FILE_SIZE];
+
+// Pauses `h`, copies its registers and frame-pointer chain, resumes it. Nothing between
+// pause and resume takes a lock or allocates: the paused thread may hold the log lock.
+static bool crumb_capture(Handle h, CrumbThread* out) {
+    if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused)))
+        return false;
+    ThreadContext ctx;
+    const Result rc = svcGetThreadContext3(&ctx, h);
+    if (R_SUCCEEDED(rc)) {
+        out->h = h;
+        out->pc = ctx.pc.x;
+        out->lr = ctx.lr;
+        out->sp = ctx.sp;
+        out->fp = ctx.fp;
+        for (u32 i = 0; i < 4; i++)
+            out->x[i] = ctx.cpu_gprs[i].x;
+        out->nframes = 0;
+        u64 fp = ctx.fp;
+        while (out->nframes < CRUMB_FRAMES && fp && (fp & 0xf) == 0 && is_readable_addr(fp, 16)) {
+            const u64* f = (const u64*)(uintptr_t)fp;
+            out->frames[out->nframes++] = f[1];
+            if (f[0] <= fp)
+                break;
+            fp = f[0];
+        }
+    }
+    svcSetThreadActivity(h, ThreadActivity_Runnable);
+    if (R_FAILED(rc))
+        return false;
+    svcGetThreadId(&out->tid, h);
+    return true;
+}
+
+static void crumb_write(u32 elapsed_ms) {
+    // Capture first, all threads back to back, then format with every thread running.
+    u32 n = 0;
+    if (g_main_thread_handle != INVALID_HANDLE && crumb_capture(g_main_thread_handle, &g_crumb_thr[n]))
+        n++;
+    for (u32 i = 0; i < MAX_GAME_THREADS; i++) {
+        const Handle h = __atomic_load_n(&g_game_threads[i], __ATOMIC_ACQUIRE);
+        if (h && h != g_main_thread_handle && crumb_capture(h, &g_crumb_thr[n]))
+            n++;
+    }
+
+    size_t pos = 0;
+#define CRUMB_PUT(...)                                                                    \
+    do {                                                                                  \
+        if (pos < sizeof(g_crumb_buf)) {                                                  \
+            const int w_ = _snprintf_r(_impure_ptr, g_crumb_buf + pos,                     \
+                                       sizeof(g_crumb_buf) - pos, __VA_ARGS__);           \
+            if (w_ > 0) pos += (size_t)w_;                                                \
+        }                                                                                 \
+    } while (0)
+    CRUMB_PUT("nup-loader crumbs seq=%u t=%ums threads=%u\n",
+              ++g_crumb_seq, elapsed_ms, n);
+    for (u32 i = 0; i < n; i++) {
+        const CrumbThread* t = &g_crumb_thr[i];
+        char pc_s[48], lr_s[48], fr_s[48];
+        nupFmtAddrMod(t->pc, pc_s, sizeof(pc_s));
+        nupFmtAddrMod(t->lr, lr_s, sizeof(lr_s));
+        CRUMB_PUT("thread %u%s h=0x%x tid=%llu pc=%s lr=%s sp=0x%llx fp=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+                  i, t->h == g_main_thread_handle ? " (main)" : "", t->h, (unsigned long long)t->tid,
+                  pc_s, lr_s, (unsigned long long)t->sp, (unsigned long long)t->fp,
+                  (unsigned long long)t->x[0], (unsigned long long)t->x[1],
+                  (unsigned long long)t->x[2], (unsigned long long)t->x[3]);
+        CRUMB_PUT("  calls:");
+        for (u32 f = 0; f < t->nframes; f++) {
+            nupFmtAddrMod(t->frames[f], fr_s, sizeof(fr_s));
+            CRUMB_PUT(" %s", fr_s);
+        }
+        CRUMB_PUT("\n");
+    }
+#undef CRUMB_PUT
+    if (pos > sizeof(g_crumb_buf))
+        pos = sizeof(g_crumb_buf);
+    // Fixed-size file: pad so each write fully replaces the previous one.
+    memset(g_crumb_buf + pos, ' ', sizeof(g_crumb_buf) - pos);
+    g_crumb_buf[sizeof(g_crumb_buf) - 1] = '\n';
+
+    FsFile f = {};
+    if (R_FAILED(nupRawFsOpenFile(g_crumb_sd, g_crumb_path, FsOpenMode_Write, &f)))
+        return;
+    nupRawFileWrite(&f, 0, g_crumb_buf, sizeof(g_crumb_buf), FsWriteOption_Flush);
+    serviceClose(&f.s);
+    nupRawFsCommit(g_crumb_sd);
+}
+
+// Breadcrumbs run on their own thread so nothing they wait on (the log lock, a log
+// flush) can hold them back: their last timestamp is then the last moment the process
+// was alive. Time is real elapsed time since the heartbeat started.
+static Thread g_crumb_thread;
+static alignas(0x1000) u8 g_crumb_stack[0x4000];
+static u64 g_crumb_start_tick = 0;
+
+static void crumb_thread_fn(void* arg) {
+    (void)arg;
+    for (;;) {
+        const u32 now_ms = (u32)(armTicksToNs(armGetSystemTick() - g_crumb_start_tick) / 1000000u);
+        const bool fast = now_ms >= g_quirks.crumb_fast_from_ms && now_ms < g_quirks.crumb_fast_to_ms;
+        crumb_write(now_ms);
+        svcSleepThread((fast ? 5ull : 100ull) * 1000000ULL);
+    }
+}
+
 static void heartbeat_thread_fn(void* arg) {
     (void)arg;
     if (nupTraceIsEnabled()) {
@@ -1198,8 +1419,25 @@ static void heartbeat_thread_fn(void* arg) {
     }
 }
 
-void nupDiagStartHeartbeat(void) {
+void nupDiagStartHeartbeat(FsFileSystem* sd, u64 title_id) {
     g_main_thread_handle = envGetMainThreadHandle();
+    if (sd && nupTraceIsEnabled()) {
+        snprintf(g_crumb_path, sizeof(g_crumb_path), "/kaihen/traces/%016llx.crumbs.txt",
+                 (unsigned long long)title_id);
+        nupRawFsDeleteFile(sd, g_crumb_path);
+        const Result crc = nupRawFsCreateFile(sd, g_crumb_path, CRUMB_FILE_SIZE, 0);
+        g_crumb_sd = sd;
+        g_crumb_on = R_SUCCEEDED(crc);
+        nupLogf("[crumbs] %s every 100 ms -> 0x%x\n", g_crumb_path, crc);
+    }
+    if (g_crumb_on) {
+        g_crumb_start_tick = armGetSystemTick();
+        Result crc = threadCreate(&g_crumb_thread, crumb_thread_fn, NULL,
+                                  g_crumb_stack, sizeof(g_crumb_stack), 0x20, -2);
+        if (R_SUCCEEDED(crc))
+            crc = threadStart(&g_crumb_thread);
+        nupLogf("[crumbs] thread start -> 0x%x\n", crc);
+    }
     Result hb_rc = threadCreate(&g_hb_thread, heartbeat_thread_fn, NULL,
                                 g_hb_stack, sizeof(g_hb_stack), 0x20, -2);
     if (R_SUCCEEDED(hb_rc))
@@ -1554,4 +1792,130 @@ void nupDiagDumpLatestErpt(Handle hen_sm, FsFileSystem* sd) {
     }
     serviceClose(&mgr);
     serviceClose(&r);
+}
+
+// Core snapshot ("NUPCORE1", little-endian):
+//   header  : magic[8], entry_pc, sp, fp, lr, tpidr_el0, tpidrro_el0 (u64 each)
+//   modules : u32 count, then count x {char name[32]; u64 base; u64 size}
+//   records : {u64 addr; u64 len; u32 perm; u32 type}; perm bit 31 set = region extent
+//             (no data follows), clear = a run of len bytes follows. Ends with addr=len=0
+// Only non-zero pages are written; everything not in a run reads as zero (or unmapped
+// when no region covered it, which the replay reports as a fault).
+typedef struct {
+    FsFile f;
+    s64 pos;
+    Result rc;
+    u8* buf;
+} CoreWriter;
+
+static void core_put(CoreWriter* w, const void* src, u64 len) {
+    const u8* p = (const u8*)src;
+    while (R_SUCCEEDED(w->rc) && len) {
+        const u64 n = len < 0x40000 ? len : 0x40000;
+        memcpy(w->buf, p, (size_t)n);  // via a heap buffer: fs is not handed code mappings
+        w->rc = nupRawFileWrite(&w->f, w->pos, w->buf, n, FsWriteOption_None);
+        w->pos += (s64)n;
+        p += n;
+        len -= n;
+    }
+}
+
+static bool page_is_zero(const u8* p) {
+    const u64* q = (const u64*)p;
+    for (u32 i = 0; i < 0x1000 / 8; i++)
+        if (q[i]) return false;
+    return true;
+}
+
+void nupDiagCoreSnapshot(FsFileSystem* sd, const char* path, u64 entry_pc) {
+    u64 sp, fp, lr, tpidr, tpidrro;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+    __asm__ volatile("mov %0, x29" : "=r"(fp));
+    __asm__ volatile("mov %0, x30" : "=r"(lr));
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tpidrro));
+    if (!sd || !path)
+        return;
+    fsFsDeleteFile(sd, path);
+    // Static, not malloc: this runs on a game thread whose libnx thread data is cleared.
+    static alignas(0x1000) u8 s_core_buf[0x40000];
+    CoreWriter w = { .rc = fsFsCreateFile(sd, path, 0, 0), .buf = s_core_buf };
+    if (R_SUCCEEDED(w.rc))
+        w.rc = nupRawFsOpenFile(sd, path, FsOpenMode_Write | FsOpenMode_Append, &w.f);
+
+    const u64 hdr[6] = { entry_pc, sp, fp, lr, tpidr, tpidrro };
+    core_put(&w, "NUPCORE1", 8);
+    core_put(&w, hdr, sizeof(hdr));
+    const u32 mcount = g_mods.count;
+    core_put(&w, &mcount, 4);
+    for (u32 i = 0; i < mcount; i++) {
+        char name[32] = {};
+        memcpy(name, g_mods.mods[i].name, sizeof(name) - 1);
+        const u64 mr[2] = { g_mods.mods[i].nso_base, g_mods.mods[i].total_size };
+        core_put(&w, name, sizeof(name));
+        core_put(&w, mr, sizeof(mr));
+    }
+
+    u64 regions = 0, bytes = 0, addr = 0;
+    for (int iter = 0; iter < 4096 && R_SUCCEEDED(w.rc); iter++) {
+        MemoryInfo mi = {};
+        u32 pi = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) || mi.size == 0)
+            break;
+        const u64 next = mi.addr + mi.size;
+        if (next <= addr)
+            break;
+        addr = next;
+        if (mi.type == MemType_Unmapped || mi.type == MemType_Io || !(mi.perm & Perm_R))
+            continue;
+        // Logged before reading: if a read faults, the last line names the region.
+        // Uncached (device) mappings fault on accesses normal memory allows: extent only.
+        const bool uncached = (mi.attr & MemAttr_IsUncached) != 0;
+        nupLogf("[core] region %016llx+%llx type=0x%x perm=%u attr=0x%x%s\n",
+                (unsigned long long)mi.addr, (unsigned long long)mi.size, mi.type, mi.perm,
+                mi.attr, uncached ? " (uncached, contents skipped)" : "");
+        regions++;
+        // Region extent first (no data, perm has CORE_REGION set), then its non-zero runs.
+        {
+            const u64 rh[2] = { mi.addr, mi.size };
+            const u32 rt[2] = { mi.perm | 0x80000000u, mi.type };
+            core_put(&w, rh, sizeof(rh));
+            core_put(&w, rt, sizeof(rt));
+        }
+        // Coalesce runs of non-zero pages within this region.
+        u64 run = 0, run_len = 0;
+        for (u64 pg = mi.addr; !uncached && pg <= next && R_SUCCEEDED(w.rc); pg += 0x1000) {
+            // The copy buffer's own pages are left out (they change while being written).
+            const bool own = pg >= (u64)(uintptr_t)w.buf && pg < (u64)(uintptr_t)w.buf + 0x40000;
+            const bool nz = pg < next && !own && !page_is_zero((const u8*)(uintptr_t)pg);
+            if (nz) {
+                if (!run_len) run = pg;
+                run_len += 0x1000;
+            }
+            if ((!nz || pg + 0x1000 >= next) && run_len) {
+                const u64 rh[2] = { run, run_len };
+                const u32 rt[2] = { mi.perm, mi.type };
+                core_put(&w, rh, sizeof(rh));
+                core_put(&w, rt, sizeof(rt));
+                core_put(&w, (const void*)(uintptr_t)run, run_len);
+                bytes += run_len;
+                run_len = 0;
+            }
+        }
+        if (R_SUCCEEDED(w.rc)) {
+            nupRawFileFlush(&w.f);
+            nupRawFsCommit(sd);
+        }
+    }
+    const u64 end[3] = { 0, 0, 0 };
+    core_put(&w, end, sizeof(end));
+    if (w.f.s.session) {
+        nupRawFileFlush(&w.f);
+        serviceClose(&w.f.s);
+    }
+    nupRawFsCommit(sd);
+    nupLogf("[core] %s: entry=%016llx sp=%016llx tpidr=%016llx tpidrro=%016llx regions=%llu bytes=%llu rc=0x%x\n",
+            path, (unsigned long long)entry_pc, (unsigned long long)sp,
+            (unsigned long long)tpidr, (unsigned long long)tpidrro,
+            (unsigned long long)regions, (unsigned long long)bytes, w.rc);
 }

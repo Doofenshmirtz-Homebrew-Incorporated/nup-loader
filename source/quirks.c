@@ -31,26 +31,30 @@ void nupQuirksLoad(FsFileSystem* sd, u64 title_id) {
     snprintf(path, sizeof(path), "/kaihen/config/quirks/%016llx.ini",
              (unsigned long long)title_id);
     FsFile f = {};
-    if (R_FAILED(nupRawFsOpenFile(sd, path, FsOpenMode_Read, &f)))
-        return;
-
-    s64 sz = 0;
-    if (R_FAILED(fsFileGetSize(&f, &sz)) || sz <= 0) {
-        fsFileClose(&f);
+    const Result orc = nupRawFsOpenFile(sd, path, FsOpenMode_Read, &f);
+    if (R_FAILED(orc)) {
+        // 0x202 = path not found: the normal case for a title without quirks.
+        nupLogf("[quirks] none for %016llx (%s open rc=0x%x)\n",
+                (unsigned long long)title_id, path, orc);
         return;
     }
-    if (sz > 4095) sz = 4095;
+
     char buf[4096];
     u64 got = 0;
-    const Result rc = fsFileRead(&f, 0, buf, (u64)sz, FsReadOption_None, &got);
-    fsFileClose(&f);
-    if (R_FAILED(rc) || got == 0)
+    const Result rc = nupRawFileRead(&f, 0, buf, sizeof(buf) - 1, &got);
+    serviceClose(&f.s);
+    if (R_FAILED(rc) || got == 0) {
+        nupLogf("[quirks] %s unreadable (rc=0x%x got=%llu), ignored\n",
+                path, rc, (unsigned long long)got);
         return;
+    }
     buf[got] = '\0';
     g_quirks.loaded = true;
 
+    // A UTF-8 BOM (Notepad and friends) would otherwise glue onto the first key.
+    char* text = (got >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0) ? buf + 3 : buf;
     char* save = NULL;
-    for (char* line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+    for (char* line = strtok_r(text, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         char* p = trim_ws(line);
         if (!*p || *p == '#' || *p == ';')
             continue;
@@ -66,14 +70,30 @@ void nupQuirksLoad(FsFileSystem* sd, u64 title_id) {
         else if (strcmp(key, "hbl_exc_hook") == 0)
             g_quirks.hbl_exc_hook = (num != 0);
         else if (strcmp(key, "main_stack_mb") == 0)
-            g_quirks.main_stack_mb = num ? clamp_u32(num, 1, 4) : 0;
+            g_quirks.main_stack_mb = num ? clamp_u32(num, 1, 16) : 0;
         else if (strcmp(key, "tmem_reserve_mb") == 0)
             g_quirks.tmem_reserve_mb = num ? clamp_u32(num, 1, 32) : 0;
         else if (strcmp(key, "fast_trace_ms") == 0)
             g_quirks.fast_trace_ms = num ? clamp_u32(num, 5, 25) : 0;
+        else if (strcmp(key, "dump_compat") == 0)
+            g_quirks.dump_compat = (num != 0);
+        else if (strcmp(key, "core_ctor") == 0) {
+            g_quirks.core_ctor_set = true;
+            g_quirks.core_ctor = (u32)num;
+        } else if (strcmp(key, "crumb_fast_from_ms") == 0)
+            g_quirks.crumb_fast_from_ms = (u32)num;
+        else if (strcmp(key, "crumb_fast_to_ms") == 0)
+            g_quirks.crumb_fast_to_ms = (u32)num;
+        else if (strcmp(key, "test_fault") == 0)
+            g_quirks.test_fault = (num != 0);
+        else
+            nupLogf("[quirks] %s: unknown key '%s' ignored\n", path, key);
     }
 
-    nupLogf("[quirks] loaded %s: nv_init_heap=%d hbl_exc_hook=%d main_stack_mb=%u tmem_reserve_mb=%u fast_trace_ms=%u\n",
+    nupLogf("[quirks] loaded %s: nv_init_heap=%d hbl_exc_hook=%d main_stack_mb=%u tmem_reserve_mb=%u fast_trace_ms=%u dump_compat=%d test_fault=%d core_ctor=%d crumb_fast=%u-%ums\n",
             path, g_quirks.nv_init_heap ? 1 : 0, g_quirks.hbl_exc_hook ? 1 : 0,
-            g_quirks.main_stack_mb, g_quirks.tmem_reserve_mb, g_quirks.fast_trace_ms);
+            g_quirks.main_stack_mb, g_quirks.tmem_reserve_mb, g_quirks.fast_trace_ms,
+            g_quirks.dump_compat ? 1 : 0, g_quirks.test_fault ? 1 : 0,
+            g_quirks.core_ctor_set ? (int)g_quirks.core_ctor : -1,
+            g_quirks.crumb_fast_from_ms, g_quirks.crumb_fast_to_ms);
 }

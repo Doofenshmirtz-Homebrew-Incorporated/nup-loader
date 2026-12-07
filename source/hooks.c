@@ -4,6 +4,7 @@
 // handled natively at the SVC/HIPC boundary in svc_entry.s + svc_hipc.c + vfs_romfs.c
 // so 100% of Nintendo's SDK C++ code executes unmodified across all SDK versions.
 #include "hooks.h"
+#include "compat_alloc.h"
 #include "quirks.h"
 #include "diag.h"
 #include "elf_loader.h"
@@ -314,6 +315,7 @@ static void hook_nninitStartup(void) {
     nupLogf("[6/6] entering nninitStartup @ %p\n", (void*)real_nninitStartup);
     nupSvcHipcSetInStartup(true);
     if (real_nninitStartup) real_nninitStartup();
+    nupCompatAllocSetMallocReady();
     nupSvcHipcSetInStartup(false);
     nupLogf("[6/6] nninitStartup returned!\n");
     log_used_mem("after nninitStartup");
@@ -441,8 +443,154 @@ static void wrap_nvnQueuePresentTexture(void* q, void* w, int idx) {
     if (real_nvnQueuePresentTexture) real_nvnQueuePresentTexture(q, w, idx);
 }
 
+// Network readiness, as the game sees it: Cobalt-based apps (YouTube) show "could not
+// connect" from these results alone, and [trace-api] only records arguments. Pass-through;
+// each call site logs its first few results.
+static bool (*real_NifmIsNetworkAvailable)(void) = NULL;
+static u32 (*real_NifmGetInternetConnectionStatus)(void*) = NULL;
+static u32 (*real_NifmGetCurrentIpConfigInfo)(u32*, u32*, u32*, u32*, u32*) = NULL;
+static u32 (*real_TimeGetCurrentTime)(s64*) = NULL;
+static int (*real_SockGetAddrInfo)(const char*, const char*, const void*, void**) = NULL;
+static int (*real_SockConnect)(int, const void*, u32) = NULL;
+static int (*real_SockGetLastError)(void) = NULL;
+static void (*real_ErrShowError)(u32) = NULL;
+static void (*real_ErrShowApplicationError)(const void*) = NULL;
+
+static bool net_log_slot(volatile u32* n, u32 cap) {
+    return __atomic_fetch_add(n, 1, __ATOMIC_RELAXED) < cap;
+}
+static void fmt_ip4(u32 be, char* out, size_t sz) {
+    const u8* b = (const u8*)&be;
+    snprintf(out, sz, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+
+static bool hook_NifmIsNetworkAvailable(void) {
+    static volatile u32 n = 0;
+    const bool r = real_NifmIsNetworkAvailable ? real_NifmIsNetworkAvailable() : false;
+    if (net_log_slot(&n, 8)) nupLogf("[net] nifm::IsNetworkAvailable -> %d\n", r ? 1 : 0);
+    return r;
+}
+static u32 hook_NifmGetInternetConnectionStatus(void* out) {
+    static volatile u32 n = 0;
+    const u32 rc = real_NifmGetInternetConnectionStatus ? real_NifmGetInternetConnectionStatus(out) : 0xffffffffu;
+    if (net_log_slot(&n, 8)) {
+        const u8* b = (const u8*)out;
+        nupLogf("[net] nifm::GetInternetConnectionStatus -> 0x%x status=%02x %02x %02x %02x %02x %02x\n",
+                rc, b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : 0, b ? b[3] : 0, b ? b[4] : 0, b ? b[5] : 0);
+    }
+    return rc;
+}
+static u32 hook_NifmGetCurrentIpConfigInfo(u32* ip, u32* mask, u32* gw, u32* dns1, u32* dns2) {
+    static volatile u32 n = 0;
+    const u32 rc = real_NifmGetCurrentIpConfigInfo ? real_NifmGetCurrentIpConfigInfo(ip, mask, gw, dns1, dns2) : 0xffffffffu;
+    if (net_log_slot(&n, 4)) {
+        char a[16], g[16], d1[16], d2[16];
+        fmt_ip4(ip ? *ip : 0, a, sizeof(a)); fmt_ip4(gw ? *gw : 0, g, sizeof(g));
+        fmt_ip4(dns1 ? *dns1 : 0, d1, sizeof(d1)); fmt_ip4(dns2 ? *dns2 : 0, d2, sizeof(d2));
+        nupLogf("[net] nifm::GetCurrentIpConfigInfo -> 0x%x ip=%s gw=%s dns=%s,%s\n", rc, a, g, d1, d2);
+    }
+    return rc;
+}
+static u32 hook_TimeGetCurrentTime(s64* out) {
+    static volatile u32 n = 0;
+    const u32 rc = real_TimeGetCurrentTime ? real_TimeGetCurrentTime(out) : 0xffffffffu;
+    if (net_log_slot(&n, 4)) nupLogf("[net] time::StandardUserSystemClock::GetCurrentTime -> 0x%x posix=%lld\n",
+                                     rc, out ? (long long)*out : 0LL);
+    return rc;
+}
+// "a.b.c.d,a.b.c.d,..." for every IPv4 entry of a nn::socket::AddrInfo list (BSD layout:
+// ai_family +0x4, ai_addr +0x18, ai_next +0x28; SockAddrIn: len, family, port, addr).
+static void fmt_addrinfo_list(const u8* ai, char* out, size_t sz) {
+    size_t o = 0;
+    out[0] = '\0';
+    for (u32 i = 0; ai && i < 8 && o + 18 < sz; i++, ai = *(const u8* const*)(ai + 0x28)) {
+        const u8* sa = *(const u8* const*)(ai + 0x18);
+        char a[16] = "non-v4";
+        if (sa && sa[1] == 2) fmt_ip4(*(const u32*)(sa + 4), a, sizeof(a));
+        o += (size_t)snprintf(out + o, sz - o, "%s%s", i ? "," : "", a);
+    }
+    if (!out[0]) snprintf(out, sz, "-");
+}
+static void log_addrinfo(const char* tag, const char* node, int r, void* res) {
+    char list[160];
+    fmt_addrinfo_list(r == 0 ? (const u8*)res : NULL, list, sizeof(list));
+    nupLogf("[net] %s('%s') -> %d addrs=%s\n", tag, node ? node : "(null)", r, list);
+}
+static int hook_SockGetAddrInfo(const char* node, const char* service, const void* hints, void** res) {
+    static volatile u32 n = 0, controls = 0;
+    const int r = real_SockGetAddrInfo ? real_SockGetAddrInfo(node, service, hints, res) : -1;
+    if (!net_log_slot(&n, 32))
+        return r;
+    log_addrinfo("socket::GetAddrInfo", node, r, (r == 0 && res) ? *res : NULL);
+    // 0.0.0.0 is what DNS filters (Pi-hole, AdGuard, router parental controls) answer for a
+    // blocked name; resolve two control names once to tell that from a resolver problem.
+    const u8* ai = (r == 0 && res) ? (const u8*)*res : NULL;
+    const u8* sa = ai ? *(const u8* const*)(ai + 0x18) : NULL;
+    if (sa && sa[1] == 2 && *(const u32*)(sa + 4) == 0 && net_log_slot(&controls, 1)) {
+        static void (*free_ai)(void*) = NULL;
+        if (!free_ai)
+            free_ai = (void (*)(void*))(uintptr_t)elfFindSymbol(&g_mods, "_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE");
+        static const char* const ctl[] = { "www.google.com", "www.nintendo.com", "youtube.com" };
+        for (u32 i = 0; i < sizeof(ctl) / sizeof(ctl[0]); i++) {
+            void* cres = NULL;
+            const int cr = real_SockGetAddrInfo(ctl[i], NULL, hints, &cres);
+            log_addrinfo("control GetAddrInfo", ctl[i], cr, cres);
+            if (cr == 0 && cres && free_ai) free_ai(cres);
+        }
+    }
+    return r;
+}
+static int hook_SockGetLastError(void) {
+    return real_SockGetLastError ? real_SockGetLastError() : 0;
+}
+static int hook_SockConnect(int fd, const void* addr, u32 len) {
+    static volatile u32 n = 0;
+    // compat1 wraps Connect; the relocation hands hooks the next one past compat1, so look
+    // the target up including compat1 to keep its wrapper in the path.
+    static int (*target)(int, const void*, u32) = NULL;
+    if (!target)
+        target = (int (*)(int, const void*, u32))(uintptr_t)elfFindSymbol(&g_mods, "_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj");
+    if (!target)
+        target = real_SockConnect;
+    const int r = target ? target(fd, addr, len) : -1;
+    const int err = (r != 0 && real_SockGetLastError) ? real_SockGetLastError() : 0;
+    if (net_log_slot(&n, 64)) {
+        const u8* sa = (const u8*)addr;
+        char a[16] = "?";
+        u32 port = 0;
+        if (sa && len >= 8 && sa[1] == 2) { fmt_ip4(*(const u32*)(sa + 4), a, sizeof(a)); port = ((u32)sa[2] << 8) | sa[3]; }
+        nupLogf("[net] socket::Connect(fd=%d, %s:%u) -> %d errno=%d\n", fd, a, port, r, err);
+    }
+    return r;
+}
+static void hook_ErrShowError(u32 result) {
+    nupLogf("[net] err::ShowError(0x%x = %u-%04u)\n", result, 2000 + (result & 0x1ff), (result >> 9) & 0x1fff);
+    if (real_ErrShowError) real_ErrShowError(result);
+}
+static void hook_ErrShowApplicationError(const void* arg) {
+    const u8* b = (const u8*)arg;
+    // nn::err::ApplicationErrorArg: version/flags header, then u32 application error code
+    // number at +0x8 and the dialog message from +0x10.
+    nupLogf("[net] err::ShowApplicationError(code=%u msg='%.64s')\n",
+            b ? *(const u32*)(b + 8) : 0u, b ? (const char*)(b + 0x10) : "");
+    if (real_ErrShowApplicationError) real_ErrShowApplicationError(arg);
+}
+
+// A null NVN entry point the game calls anyway is an Instruction Abort (2168-0001) with
+// no log line: name every null lookup (first 64; extension probes may be null legally).
+static volatile u32 g_nvn_null_logs = 0;
+static void log_null_nvn_proc(const char* via, const char* name, void* caller) {
+    if (__atomic_fetch_add(&g_nvn_null_logs, 1, __ATOMIC_RELAXED) >= 64)
+        return;
+    char cs[48];
+    nupFmtAddrMod((u64)(uintptr_t)caller, cs, sizeof(cs));
+    nupLogf("[nvn] %s('%s') -> NULL (from %s)\n", via, name ? name : "(null)", cs);
+}
+
 static void* hook_NvnDeviceGetProcAddress(void* dev, const char* name) {
     void* fn = real_NvnDeviceGetProcAddress ? real_NvnDeviceGetProcAddress(dev, name) : NULL;
+    if (!fn)
+        log_null_nvn_proc("nvnDeviceGetProcAddress", name, __builtin_return_address(0));
     if (nupTraceIsEnabled() && name && name[0] && fn) {
         g_nvn_gpa_logs++;
         if (strcmp(name, "nvnDeviceInitialize") == 0) { real_nvnDeviceInitialize = (u8 (*)(void*, const void*))fn; return (void*)wrap_nvnDeviceInitialize; }
@@ -462,6 +610,8 @@ static void* hook_NvnDeviceGetProcAddress(void* dev, const char* name) {
 
 static void* hook_NvnBootstrapLoader(const char* name) {
     void* p = real_NvnBootstrapLoader ? real_NvnBootstrapLoader(name) : NULL;
+    if (!p)
+        log_null_nvn_proc("nvnBootstrapLoader", name, __builtin_return_address(0));
     if (nupTraceIsEnabled() && name && strcmp(name, "nvnDeviceGetProcAddress") == 0 && p) {
         real_NvnDeviceGetProcAddress = (void* (*)(void*, const char*))p;
         return (void*)hook_NvnDeviceGetProcAddress;
@@ -641,6 +791,15 @@ static const HookProviderEntry g_hook_registry[] = {
     // NOTE: Never hook nnMain — sdk's __nnmusl_init_dso checks GOT[nnMain] against
     // [text_start, text_end) to recognize the main DSO and initialize ELF PT_TLS.
     PROV_WRAP("nvnBootstrapLoader", hook_NvnBootstrapLoader, real_NvnBootstrapLoader, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn4nifm18IsNetworkAvailableEv", hook_NifmIsNetworkAvailable, real_NifmIsNetworkAvailable, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn4nifm27GetInternetConnectionStatusEPNS0_24InternetConnectionStatusE", hook_NifmGetInternetConnectionStatus, real_NifmGetInternetConnectionStatus, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn4nifm22GetCurrentIpConfigInfoEPNS_6socket6InAddrES3_S3_S3_S3_", hook_NifmGetCurrentIpConfigInfo, real_NifmGetCurrentIpConfigInfo, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", hook_TimeGetCurrentTime, real_TimeGetCurrentTime, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", hook_SockGetAddrInfo, real_SockGetAddrInfo, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", hook_SockConnect, real_SockConnect, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn6socket12GetLastErrorEv", hook_SockGetLastError, real_SockGetLastError, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn3err9ShowErrorENS_6ResultE", hook_ErrShowError, real_ErrShowError, HOOK_PROV_SVC, false),
+    PROV_WRAP("_ZN2nn3err20ShowApplicationErrorERKNS0_19ApplicationErrorArgE", hook_ErrShowApplicationError, real_ErrShowApplicationError, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZN2nn4diag6detail9AbortImplEv", hook_AbortImpl0, real_AbortImpl0, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZN2nn4diag6detail9AbortImplEPKNS_6ResultE", hook_AbortImplRes, real_AbortImplRes, HOOK_PROV_SVC, false),
     PROV_WRAP("_ZN2nn4diag6detail5AbortEPKNS_6ResultE", hook_AbortRes, real_AbortRes, HOOK_PROV_SVC, false),
