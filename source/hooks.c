@@ -4,6 +4,7 @@
 // handled natively at the SVC/HIPC boundary in svc_entry.s + svc_hipc.c + vfs_romfs.c
 // so 100% of Nintendo's SDK C++ code executes unmodified across all SDK versions.
 #include "hooks.h"
+#include "compat_alloc.h"
 #include "quirks.h"
 #include "diag.h"
 #include "elf_loader.h"
@@ -314,6 +315,7 @@ static void hook_nninitStartup(void) {
     nupLogf("[6/6] entering nninitStartup @ %p\n", (void*)real_nninitStartup);
     nupSvcHipcSetInStartup(true);
     if (real_nninitStartup) real_nninitStartup();
+    nupCompatAllocSetMallocReady();
     nupSvcHipcSetInStartup(false);
     nupLogf("[6/6] nninitStartup returned!\n");
     log_used_mem("after nninitStartup");
@@ -441,8 +443,21 @@ static void wrap_nvnQueuePresentTexture(void* q, void* w, int idx) {
     if (real_nvnQueuePresentTexture) real_nvnQueuePresentTexture(q, w, idx);
 }
 
+// A null NVN entry point the game calls anyway is an Instruction Abort (2168-0001) with
+// no log line: name every null lookup (first 64; extension probes may be null legally).
+static volatile u32 g_nvn_null_logs = 0;
+static void log_null_nvn_proc(const char* via, const char* name, void* caller) {
+    if (__atomic_fetch_add(&g_nvn_null_logs, 1, __ATOMIC_RELAXED) >= 64)
+        return;
+    char cs[48];
+    nupFmtAddrMod((u64)(uintptr_t)caller, cs, sizeof(cs));
+    nupLogf("[nvn] %s('%s') -> NULL (from %s)\n", via, name ? name : "(null)", cs);
+}
+
 static void* hook_NvnDeviceGetProcAddress(void* dev, const char* name) {
     void* fn = real_NvnDeviceGetProcAddress ? real_NvnDeviceGetProcAddress(dev, name) : NULL;
+    if (!fn)
+        log_null_nvn_proc("nvnDeviceGetProcAddress", name, __builtin_return_address(0));
     if (nupTraceIsEnabled() && name && name[0] && fn) {
         g_nvn_gpa_logs++;
         if (strcmp(name, "nvnDeviceInitialize") == 0) { real_nvnDeviceInitialize = (u8 (*)(void*, const void*))fn; return (void*)wrap_nvnDeviceInitialize; }
@@ -462,6 +477,8 @@ static void* hook_NvnDeviceGetProcAddress(void* dev, const char* name) {
 
 static void* hook_NvnBootstrapLoader(const char* name) {
     void* p = real_NvnBootstrapLoader ? real_NvnBootstrapLoader(name) : NULL;
+    if (!p)
+        log_null_nvn_proc("nvnBootstrapLoader", name, __builtin_return_address(0));
     if (nupTraceIsEnabled() && name && strcmp(name, "nvnDeviceGetProcAddress") == 0 && p) {
         real_NvnDeviceGetProcAddress = (void* (*)(void*, const char*))p;
         return (void*)hook_NvnDeviceGetProcAddress;

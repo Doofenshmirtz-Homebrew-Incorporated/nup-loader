@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "home_forwarder.h"
+#include "home_forwarder_pkg.h"
 #include "home_fallback_icon.h"
 #include "log.h"
 #include "nup.h"
@@ -16,14 +17,6 @@
 #include <kaihen.h>
 #include <switch/crypto/aes_xts.h>
 #include <switch/crypto/sha256.h>
-
-static u64 align_up(u64 v, u64 a) {
-    return (v + (a - 1)) & ~(a - 1);
-}
-
-static void wr16(u8* p, u16 v) { memcpy(p, &v, 2); }
-static void wr32(u8* p, u32 v) { memcpy(p, &v, 4); }
-static void wr64(u8* p, u64 v) { memcpy(p, &v, 8); }
 
 static void set_msg(char* out, size_t sz, const char* fmt, ...) {
     if (!out || !sz) return;
@@ -133,164 +126,6 @@ static bool load_header_key(FsFileSystem* sd, u8 out_key[32]) {
     return false;
 }
 
-// --- PFS0 builder (in-memory) ---
-
-typedef struct {
-    const char* name;
-    const u8* data;
-    size_t size;
-} PfsFile;
-
-static bool build_pfs0(const PfsFile* files, u32 count, u8** out_buf, size_t* out_sz) {
-    size_t str_sz = 0;
-    size_t data_sz = 0;
-    for (u32 i = 0; i < count; i++) {
-        str_sz += strlen(files[i].name) + 1;
-        data_sz += files[i].size;
-    }
-    const size_t str_aligned = (size_t)align_up(str_sz, 0x20);
-    const size_t hdr_sz = 16 + (size_t)count * 24 + str_aligned;
-    const size_t total = hdr_sz + data_sz;
-    u8* buf = (u8*)calloc(1, total);
-    if (!buf) return false;
-
-    memcpy(buf, "PFS0", 4);
-    wr32(buf + 4, count);
-    wr32(buf + 8, (u32)str_aligned);
-
-    size_t str_off = 0, data_off = 0;
-    u8* ents = buf + 16;
-    u8* strs = ents + (size_t)count * 24;
-    u8* body = buf + hdr_sz;
-    for (u32 i = 0; i < count; i++) {
-        wr64(ents + i * 24 + 0, data_off);
-        wr64(ents + i * 24 + 8, files[i].size);
-        wr32(ents + i * 24 + 16, (u32)str_off);
-        const size_t nlen = strlen(files[i].name) + 1;
-        memcpy(strs + str_off, files[i].name, nlen);
-        memcpy(body + data_off, files[i].data, files[i].size);
-        str_off += nlen;
-        data_off += files[i].size;
-    }
-    *out_buf = buf;
-    *out_sz = total;
-    return true;
-}
-
-// --- Minimal 2-file RomFS builder for Control NCA (control.nacp + icon_AmericanEnglish.dat) ---
-
-static u32 romfs_hash(u32 parent_off, const char* name, u32 len) {
-    u32 h = parent_off ^ 123456789u;
-    for (u32 i = 0; i < len; i++) {
-        h = (h >> 5) | (h << 27);
-        h ^= (u8)name[i];
-    }
-    return h;
-}
-
-static bool build_control_romfs(const u8* nacp, size_t nacp_sz,
-                                const u8* icon, size_t icon_sz,
-                                u8** out_buf, size_t* out_sz) {
-    // Include all 16 official HOS icon filenames pointing at the same JPEG
-    // data so HOME displays the icon regardless of system language (e.g. de/fr/jp/en).
-    static const char* const names[17] = {
-        "control.nacp",
-        "icon_AmericanEnglish.dat",
-        "icon_BritishEnglish.dat",
-        "icon_Japanese.dat",
-        "icon_French.dat",
-        "icon_German.dat",
-        "icon_LatinAmericanSpanish.dat",
-        "icon_Spanish.dat",
-        "icon_Italian.dat",
-        "icon_Dutch.dat",
-        "icon_CanadianFrench.dat",
-        "icon_Portuguese.dat",
-        "icon_Russian.dat",
-        "icon_Korean.dat",
-        "icon_TraditionalChinese.dat",
-        "icon_SimplifiedChinese.dat",
-        "icon_BrazilianPortuguese.dat",
-    };
-    const int kCount = 17;
-    const u32 kFileBuckets = 19;
-
-    u32 foffs[17];
-    u64 file_tbl_sz = 0;
-    for (int i = 0; i < kCount; i++) {
-        foffs[i] = (u32)file_tbl_sz;
-        file_tbl_sz += 0x20u + align_up(strlen(names[i]), 4);
-    }
-
-    const u64 dir_hash_off  = 0x50;
-    const u64 dir_hash_sz   = 3 * 4;       // 3 buckets
-    const u64 dir_tbl_off   = dir_hash_off + dir_hash_sz;
-    const u64 dir_tbl_sz    = 0x18;        // single root dir
-    const u64 file_hash_off = dir_tbl_off + dir_tbl_sz;
-    const u64 file_hash_sz  = kFileBuckets * 4;
-    const u64 file_tbl_off  = file_hash_off + file_hash_sz;
-    const u64 data_off      = align_up(file_tbl_off + file_tbl_sz, 0x10);
-    const u64 f0_off        = 0;
-    const u64 f1_off        = align_up(nacp_sz, 0x10);
-    const u64 total         = align_up(data_off + f1_off + icon_sz, 0x10);
-
-    u8* buf = (u8*)calloc(1, (size_t)total);
-    if (!buf) return false;
-
-    // Header (0x50 bytes)
-    wr64(buf + 0x00, 0x50);
-    wr64(buf + 0x08, dir_hash_off);
-    wr64(buf + 0x10, dir_hash_sz);
-    wr64(buf + 0x18, dir_tbl_off);
-    wr64(buf + 0x20, dir_tbl_sz);
-    wr64(buf + 0x28, file_hash_off);
-    wr64(buf + 0x30, file_hash_sz);
-    wr64(buf + 0x38, file_tbl_off);
-    wr64(buf + 0x40, file_tbl_sz);
-    wr64(buf + 0x48, data_off);
-
-    // Init hash tables to 0xFFFFFFFF
-    u32* dhash = (u32*)(buf + dir_hash_off);
-    u32* fhash = (u32*)(buf + file_hash_off);
-    for (u32 i = 0; i < 3; i++) dhash[i] = 0xFFFFFFFFu;
-    for (u32 i = 0; i < kFileBuckets; i++) fhash[i] = 0xFFFFFFFFu;
-
-    // Root dir entry at offset 0
-    const u32 rb = romfs_hash(0, "", 0) % 3u;
-    dhash[rb] = 0;
-    u8* rd = buf + dir_tbl_off;
-    wr32(rd + 0x00, 0);           // parent = 0
-    wr32(rd + 0x04, 0xFFFFFFFFu); // sibling
-    wr32(rd + 0x08, 0xFFFFFFFFu); // child dir
-    wr32(rd + 0x0c, 0);           // first file = 0
-    wr32(rd + 0x10, 0xFFFFFFFFu); // hash next
-    wr32(rd + 0x14, 0);           // name_len = 0
-
-    // Write payload once: control.nacp at f0_off, icon JPEG at f1_off
-    memcpy(buf + data_off + f0_off, nacp, nacp_sz);
-    memcpy(buf + data_off + f1_off, icon, icon_sz);
-
-    // File entries
-    for (int i = 0; i < kCount; i++) {
-        const u32 nl = (u32)strlen(names[i]);
-        const u32 b = romfs_hash(0, names[i], nl) % kFileBuckets;
-        const u32 prev = fhash[b];
-        fhash[b] = foffs[i];
-        u8* fe = buf + file_tbl_off + foffs[i];
-        wr32(fe + 0x00, 0);                                             // parent dir = 0
-        wr32(fe + 0x04, (i + 1 < kCount) ? foffs[i + 1] : 0xFFFFFFFFu); // next sibling
-        wr64(fe + 0x08, (i == 0) ? f0_off : f1_off);                    // data offset
-        wr64(fe + 0x10, (i == 0) ? nacp_sz : icon_sz);                  // data size
-        wr32(fe + 0x18, prev);                                          // hash chain
-        wr32(fe + 0x1c, nl);                                            // name len
-        memcpy(fe + 0x20, names[i], nl);
-    }
-
-    *out_buf = buf;
-    *out_sz = (size_t)total;
-    return true;
-}
-
 // --- NCA3 encryption helper ---
 
 static void encrypt_nca_header(u8 hdr[0xC00], const u8 header_key[32]) {
@@ -302,173 +137,18 @@ static void encrypt_nca_header(u8 hdr[0xC00], const u8 header_key[32]) {
     }
 }
 
-// --- Stamp SeedSwCV code-verification mark into Program NCA header (0x000..0x1FF) ---
-// Used by seedswap-sig.nso (SIG_CODEINFO) so FS hands Loader the donor's valid
-// Nintendo Sig2 + header hash (matching the donor ACID spliced into main.npdm).
-static void stamp_seedsw_cv(u8 hdr[0xC00], const u8 donor_code_info[0x1a4]) {
-    u32 sig_sz = 0x100u;
-    for (size_t i = 0x100; i < 0x180; i++) {
-        if (donor_code_info[i] != 0) {
-            sig_sz = 0x180u;
-            break;
-        }
-    }
-    const u32 at = 0x200u - sig_sz;
-    memcpy(hdr + at, donor_code_info, sig_sz);
-    memset(hdr, 0, at);
-    memcpy(hdr + 0x00, "SeedSwCV", 8);
-    wr32(hdr + 0x08, at);
-    wr32(hdr + 0x0c, sig_sz);
-    sha256CalculateHash(hdr + 0x10, hdr + 0x200, 0x200);
-    memcpy(hdr + 0x30, donor_code_info + 0x180, 32);
-}
-
-// --- Build PFS0-backed NCA3 (Program or Meta, crypto_type = 1 None) ---
-
-static bool build_pfs0_nca(u64 title_id, u8 content_type,
-                           const u8* pfs0, size_t pfs0_sz,
-                           const u8 header_key[32],
-                           const u8* donor_code_info,
-                           u8** out_nca, size_t* out_sz,
-                           u8 out_sha256[32],
-                           u8 out_hdr_hash[32]) {
-    const u32 block_sz = 0x10000u;
-    const size_t num_blocks = (pfs0_sz + block_sz - 1) / block_sz;
-    const size_t hash_tbl_sz = num_blocks * 32;
-    const size_t pfs0_off = (size_t)align_up(hash_tbl_sz, 0x200);
-    const size_t sec_sz = (size_t)align_up(pfs0_off + pfs0_sz, 0x200);
-    const size_t total = 0xC00 + sec_sz;
-
-    u8* nca = (u8*)calloc(1, total);
-    if (!nca) return false;
-
-    // Copy PFS0 and compute block hashes
-    u8* sec = nca + 0xC00;
-    memcpy(sec + pfs0_off, pfs0, pfs0_sz);
-    for (size_t b = 0; b < num_blocks; b++) {
-        const size_t off = b * block_sz;
-        const size_t len = (pfs0_sz - off > block_sz) ? block_sz : (pfs0_sz - off);
-        sha256CalculateHash(sec + b * 32, sec + pfs0_off + off, len);
-    }
-
-    // FS header[0] at +0x400
-    u8* fsh = nca + 0x400;
-    wr16(fsh + 0x00, 2); // version
-    fsh[0x02] = 1;       // fs_type = PFS0
-    fsh[0x03] = 2;       // hash_type = HierarchicalSha256
-    fsh[0x04] = 1;       // encryption_type = None
-    // HierarchicalSha256Data at fsh + 0x08
-    sha256CalculateHash(fsh + 0x08, sec, hash_tbl_sz); // master_hash
-    wr32(fsh + 0x28, block_sz);
-    wr32(fsh + 0x2c, 2); // layer_count
-    wr64(fsh + 0x30, 0);
-    wr64(fsh + 0x38, hash_tbl_sz);
-    wr64(fsh + 0x40, pfs0_off);
-    wr64(fsh + 0x48, pfs0_sz);
-
-    // NCA3 header at +0x200
-    memcpy(nca + 0x200, "NCA3", 4);
-    nca[0x204] = 0;            // distribution_type = Download
-    nca[0x205] = content_type; // 0=Program, 1=Meta, 2=Control
-    nca[0x206] = 0;            // key_gen_old
-    nca[0x207] = 0;            // kaek_index = Application
-    wr64(nca + 0x208, total);
-    wr64(nca + 0x210, title_id);
-    wr32(nca + 0x218, 0);
-    wr32(nca + 0x21c, 0x00140500u); // sdk_version
-    nca[0x220] = 0;
-    nca[0x221] = 0;
-    // section_table[0] at +0x240
-    wr32(nca + 0x240, 0xC00u / 0x200u);
-    wr32(nca + 0x244, (u32)(total / 0x200u));
-    nca[0x248] = 1;
-    // section_hashes[0] at +0x280
-    sha256CalculateHash(nca + 0x280, fsh, 0x200);
-
-    if (out_hdr_hash)
-        sha256CalculateHash(out_hdr_hash, nca + 0x200, 0x200);
-    if (donor_code_info && donor_code_info[0x1a0] != 0)
-        stamp_seedsw_cv(nca, donor_code_info);
-
-    encrypt_nca_header(nca, header_key);
-    sha256CalculateHash(out_sha256, nca, total);
-    *out_nca = nca;
-    *out_sz = total;
-    return true;
-}
-
-// --- Build RomFS-backed NCA3 (Control, IVFC 6-level, crypto_type = 1 None) ---
-
-static bool build_romfs_nca(u64 title_id, u8 content_type,
-                            const u8* romfs, size_t romfs_sz,
-                            const u8 header_key[32],
-                            u8** out_nca, size_t* out_sz,
-                            u8 out_sha256[32]) {
-    const size_t blk = 0x4000; // 16 KiB (log2 = 14)
-    u64 lv_sz[6];
-    lv_sz[5] = align_up(romfs_sz, blk);
-    for (int i = 4; i >= 0; i--) {
-        const u64 blocks = (lv_sz[i + 1] + blk - 1) / blk;
-        lv_sz[i] = align_up(blocks * 32, blk);
-    }
-    u64 lv_off[6];
-    lv_off[0] = 0;
-    for (int i = 1; i < 6; i++)
-        lv_off[i] = lv_off[i - 1] + lv_sz[i - 1];
-
-    const size_t sec_sz = (size_t)(lv_off[5] + lv_sz[5]);
-    const size_t total = 0xC00 + sec_sz;
-    u8* nca = (u8*)calloc(1, total);
-    if (!nca) return false;
-
-    u8* sec = nca + 0xC00;
-    memcpy(sec + lv_off[5], romfs, romfs_sz);
-    for (int i = 4; i >= 0; i--) {
-        const u64 blocks = lv_sz[i + 1] / blk;
-        for (u64 b = 0; b < blocks; b++)
-            sha256CalculateHash(sec + lv_off[i] + b * 32, sec + lv_off[i + 1] + b * blk, blk);
-    }
-
-    // FS header[0] at +0x400
-    u8* fsh = nca + 0x400;
-    wr16(fsh + 0x00, 2);
-    fsh[0x02] = 0; // fs_type = RomFS
-    fsh[0x03] = 3; // hash_type = HierarchicalIntegrity (IVFC)
-    fsh[0x04] = 1; // encryption_type = None
-    // IntegrityMetaInfo at fsh + 0x08
-    memcpy(fsh + 0x08, "IVFC", 4);
-    wr32(fsh + 0x0c, 0x20000u); // version
-    wr32(fsh + 0x10, 0x20u);    // master_hash_size
-    // InfoLevelHash at fsh + 0x14
-    wr32(fsh + 0x14, 7u);       // max_layers = 7 (6 levels + master)
-    for (int i = 0; i < 6; i++) {
-        u8* lv = fsh + 0x18 + i * 24;
-        wr64(lv + 0x00, lv_off[i]);
-        wr64(lv + 0x08, lv_sz[i]);
-        wr32(lv + 0x10, 14u); // block_size_log2 = 14 (16 KiB)
-    }
-    // master_hash at fsh + 0x18 + 6*24 + 0x20 (signature_salt) = fsh + 0xC8
-    sha256CalculateHash(fsh + 0xc8, sec + lv_off[0], (size_t)lv_sz[0]);
-
-    // NCA3 header at +0x200
-    memcpy(nca + 0x200, "NCA3", 4);
-    nca[0x204] = 0;
-    nca[0x205] = content_type;
-    nca[0x206] = 0;
-    nca[0x207] = 0;
-    wr64(nca + 0x208, total);
-    wr64(nca + 0x210, title_id);
-    wr32(nca + 0x218, 0);
-    wr32(nca + 0x21c, 0x00140500u);
-    wr32(nca + 0x240, 0xC00u / 0x200u);
-    wr32(nca + 0x244, (u32)(total / 0x200u));
-    nca[0x248] = 1;
-    sha256CalculateHash(nca + 0x280, fsh, 0x200);
-
-    encrypt_nca_header(nca, header_key);
-    sha256CalculateHash(out_sha256, nca, total);
-    *out_nca = nca;
-    *out_sz = total;
+static bool build_encrypted_nca(u64 title_id, u8 content_type,
+                                const HomeFwdNcaSection* sections, u32 section_count,
+                                const u8 header_key[32],
+                                const u8* donor_code_info,
+                                u8** out_nca, size_t* out_sz,
+                                u8 out_sha256[32],
+                                u8 out_hdr_hash[32]) {
+    if (!homeFwdBuildPlainNca(title_id, content_type, sections, section_count,
+                              donor_code_info, out_nca, out_sz, out_hdr_hash))
+        return false;
+    encrypt_nca_header(*out_nca, header_key);
+    sha256CalculateHash(out_sha256, *out_nca, *out_sz);
     return true;
 }
 
@@ -545,12 +225,13 @@ static Result probe_open_code_fs(u64 title_id, u8 storage_id, u8* out_has_data) 
         serviceCreate(&ldr, h);
         owned = true;
     }
+    // Our forwarder NCAs are Switch 1-format NCA3s (ContentAttributes = 0).
     const struct {
         u8 attributes;
         u8 storage_id;
         u8 pad[6];
         u64 program_id;
-    } in = { (u8)((title_id >> 56) == 0x04u ? 1 : 0), storage_id, {0}, title_id };
+    } in = { 0, storage_id, {0}, title_id };
     u8 code_info[0x1a4] = {};
     FsFileSystem code = {};
     Result rc = serviceDispatchIn(&ldr, 0, in,
@@ -566,121 +247,200 @@ static Result probe_open_code_fs(u64 title_id, u8 storage_id, u8* out_has_data) 
     return rc;
 }
 
-// Captures the running donor's real Nintendo CodeVerificationData (0x1a4) and
-// signed ACID block (from donor's CodeFS /main.npdm) via fsp-ldr OpenCodeFileSystem.
-static bool capture_donor_verification(u8 out_code_info[0x1a4],
-                                       u8** out_acid, size_t* out_acid_sz) {
-    memset(out_code_info, 0, 0x1a4);
-    *out_acid = NULL;
-    *out_acid_sz = 0;
-
-    u64 donor_pid = 0;
-    if (R_FAILED(svcGetInfo(&donor_pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) || !donor_pid)
+static bool donor_matches_target(const u8* npdm, size_t npdm_sz, u64 target_tid, u32 want_bits) {
+    HomeFwdNpdmInfo info;
+    if (!homeFwdInspectNpdm(npdm, npdm_sz, &info))
         return false;
-
-    Service ldr = {};
-    bool owned = false;
-    Handle h = smGetServiceOverride(smEncodeName("fsp-ldr"));
-    if (h != INVALID_HANDLE) {
-        serviceCreate(&ldr, h);
-        ldr.own_handle = 0;
-    } else {
-        Service ro = {}, hen = {};
-        Result rc = kaihenGetRoSession(&ro);
-        if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, &hen);
-        if (R_FAILED(rc)) return false;
-        h = INVALID_HANDLE;
-        rc = serviceDispatch(&hen, 23,
-            .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
-            .out_handles = &h);
-        serviceClose(&hen);
-        if (R_FAILED(rc)) return false;
-        serviceCreate(&ldr, h);
-        owned = true;
-    }
-
-    static const u8 k_storages[3] = {
-        (u8)NcmStorageId_SdCard, (u8)NcmStorageId_BuiltInUser, (u8)NcmStorageId_GameCard
-    };
-    bool ok = false;
-    for (int i = 0; i < 3 && !ok; i++) {
-        const struct {
-            u8 attributes;
-            u8 storage_id;
-            u8 pad[6];
-            u64 program_id;
-        } in = { (u8)((donor_pid >> 56) == 0x04u ? 1 : 0), k_storages[i], {0}, donor_pid };
-        u8 ci[0x1a4] = {};
-        FsFileSystem code = {};
-        Result rc = serviceDispatchIn(&ldr, 0, in,
-            .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
-            .buffers = {{ci, sizeof(ci)}},
-            .out_num_objects = 1,
-            .out_objects = &code.s);
-        if (R_FAILED(rc)) continue;
-        if (ci[0x1a0] != 0) {
-            FsFile f = {};
-            if (R_SUCCEEDED(fsFsOpenFile(&code, "/main.npdm", FsOpenMode_Read, &f))) {
-                s64 fsz = 0;
-                if (R_SUCCEEDED(fsFileGetSize(&f, &fsz)) && fsz >= 0x80 && fsz <= 0x40000) {
-                    u8* buf = (u8*)malloc((size_t)fsz);
-                    u64 got = 0;
-                    if (buf && R_SUCCEEDED(fsFileRead(&f, 0, buf, (u64)fsz, FsReadOption_None, &got)) &&
-                        got == (u64)fsz && memcmp(buf, "META", 4) == 0) {
-                        u32 acid_off = 0, acid_sz = 0;
-                        memcpy(&acid_off, buf + 0x78, 4);
-                        memcpy(&acid_sz,  buf + 0x7c, 4);
-                        if (acid_sz >= 0x240 && (u64)acid_off + acid_sz <= got &&
-                            memcmp(buf + acid_off + 0x200, "ACID", 4) == 0) {
-                            u8* acid = (u8*)malloc(acid_sz);
-                            if (acid) {
-                                memcpy(acid, buf + acid_off, acid_sz);
-                                memcpy(out_code_info, ci, sizeof(ci));
-                                *out_acid = acid;
-                                *out_acid_sz = acid_sz;
-                                ok = true;
-                            }
-                        }
-                    }
-                    free(buf);
-                }
-                fsFileClose(&f);
-            }
-        }
-        fsFsClose(&code);
-    }
-    if (owned) serviceClose(&ldr);
-    return ok;
+    return info.key_bits == want_bits &&
+           target_tid != info.host_pid &&
+           target_tid >= info.pid_min &&
+           target_tid <= info.pid_max;
 }
 
-// Replaces target_npdm's ACID block with donor_acid while preserving target META & ACI0.
-static bool splice_donor_acid(const u8* target, size_t target_sz,
-                              const u8* donor_acid, size_t donor_acid_sz,
-                              u8** out_npdm, size_t* out_sz) {
-    if (!target || target_sz < 0x80 || memcmp(target, "META", 4) != 0 || !donor_acid || donor_acid_sz < 0x240)
-        return false;
-    u32 aci0_off = 0, aci0_sz = 0;
-    memcpy(&aci0_off, target + 0x70, 4);
-    memcpy(&aci0_sz,  target + 0x74, 4);
-    if (aci0_sz < 0x40 || (u64)aci0_off + aci0_sz > target_sz)
-        return false;
+// Captures a matching donor's complete Nintendo-signed main.npdm and CodeVerificationData (0x1a4).
+// 1) Tries the currently running donor process via fsp-ldr OpenCodeFileSystem.
+// 2) Falls back to SeedSwap's cached host folders (/switch/seedswap/hosts/<tid>/main.npdm + codeinfo.bin).
+static bool capture_matching_donor(FsFileSystem* sd, u64 target_tid,
+                                   u8 out_code_info[0x1a4],
+                                   u8** out_donor_npdm, size_t* out_donor_npdm_sz) {
+    memset(out_code_info, 0, 0x1a4);
+    *out_donor_npdm = NULL;
+    *out_donor_npdm_sz = 0;
 
-    const u32 new_aci0_off = 0x80u;
-    const u32 new_acid_off = (u32)align_up((u64)new_aci0_off + aci0_sz, 0x10);
-    const size_t new_sz = (size_t)new_acid_off + donor_acid_sz;
-    u8* out = (u8*)calloc(1, new_sz);
-    if (!out) return false;
+    const bool want_sw2 = ((target_tid >> 56) == 0x04u);
+    const u32 want_bits = want_sw2 ? 3072u : 2048u;
 
-    memcpy(out, target, 0x80);
-    memcpy(out + new_aci0_off, target + aci0_off, aci0_sz);
-    memcpy(out + new_acid_off, donor_acid, donor_acid_sz);
-    wr32(out + 0x70, new_aci0_off);
-    wr32(out + 0x74, aci0_sz);
-    wr32(out + 0x78, new_acid_off);
-    wr32(out + 0x7c, (u32)donor_acid_sz);
-    *out_npdm = out;
-    *out_sz = new_sz;
+    // 1. Try currently running donor process
+    u64 donor_pid = 0;
+    if (R_SUCCEEDED(svcGetInfo(&donor_pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) &&
+        donor_pid && donor_pid != target_tid &&
+        ((donor_pid >> 56) == (want_sw2 ? 0x04u : 0x01u))) {
+        Service ldr = {};
+        bool owned = false;
+        Handle h = smGetServiceOverride(smEncodeName("fsp-ldr"));
+        if (h != INVALID_HANDLE) {
+            serviceCreate(&ldr, h);
+            ldr.own_handle = 0;
+        } else {
+            Service ro = {}, hen = {};
+            Result rc = kaihenGetRoSession(&ro);
+            if (R_SUCCEEDED(rc)) rc = kaihenOpenHomebrewSession(&ro, &hen);
+            if (R_SUCCEEDED(rc)) {
+                h = INVALID_HANDLE;
+                rc = serviceDispatch(&hen, 23,
+                    .out_handle_attrs = {SfOutHandleAttr_HipcCopy},
+                    .out_handles = &h);
+                serviceClose(&hen);
+                if (R_SUCCEEDED(rc)) {
+                    serviceCreate(&ldr, h);
+                    owned = true;
+                }
+            }
+        }
+        if (serviceIsActive(&ldr)) {
+            static const u8 k_storages[3] = {
+                (u8)NcmStorageId_SdCard, (u8)NcmStorageId_BuiltInUser, (u8)NcmStorageId_GameCard
+            };
+            bool ok = false;
+            for (int i = 0; i < 3 && !ok; i++) {
+                const struct {
+                    u8 attributes;
+                    u8 storage_id;
+                    u8 pad[6];
+                    u64 program_id;
+                } in = { (u8)(want_sw2 ? 1 : 0), k_storages[i], {0}, donor_pid };
+                u8 ci[0x1a4] = {};
+                FsFileSystem code = {};
+                Result rc = serviceDispatchIn(&ldr, 0, in,
+                    .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                    .buffers = {{ci, sizeof(ci)}},
+                    .out_num_objects = 1,
+                    .out_objects = &code.s);
+                if (R_FAILED(rc)) continue;
+                if (ci[0x1a0] != 0) {
+                    FsFile f = {};
+                    if (R_SUCCEEDED(fsFsOpenFile(&code, "/main.npdm", FsOpenMode_Read, &f))) {
+                        s64 fsz = 0;
+                        if (R_SUCCEEDED(fsFileGetSize(&f, &fsz)) &&
+                            fsz >= 0x80 && fsz <= (s64)HOME_FWD_MAX_NPDM_SIZE) {
+                            u8* buf = (u8*)malloc((size_t)fsz);
+                            u64 got = 0;
+                            if (buf && R_SUCCEEDED(fsFileRead(&f, 0, buf, (u64)fsz, FsReadOption_None, &got)) &&
+                                got == (u64)fsz && donor_matches_target(buf, (size_t)fsz, target_tid, want_bits)) {
+                                memcpy(out_code_info, ci, sizeof(ci));
+                                *out_donor_npdm = buf;
+                                *out_donor_npdm_sz = (size_t)fsz;
+                                buf = NULL;
+                                ok = true;
+                            }
+                            free(buf);
+                        }
+                        fsFileClose(&f);
+                    }
+                }
+                fsFsClose(&code);
+            }
+            if (owned) serviceClose(&ldr);
+            if (ok) return true;
+        }
+    }
+
+    // 2. Fallback: scan SeedSwap cached host folders on SD
+    static const char* const host_roots[] = {
+        "/switch/seedswap/hosts",
+        "/seedswap/hosts",
+    };
+    for (size_t r = 0; r < sizeof(host_roots) / sizeof(host_roots[0]); r++) {
+        FsDir dir = {};
+        if (R_FAILED(nupRawFsOpenDir(sd, host_roots[r], FsDirOpenMode_ReadDirs, &dir)))
+            continue;
+        FsDirectoryEntry ent;
+        s64 total = 0;
+        bool ok = false;
+        while (!ok && R_SUCCEEDED(fsDirRead(&dir, &total, 1, &ent)) && total == 1) {
+            if (ent.type != FsDirEntryType_Dir || strlen(ent.name) != 16)
+                continue;
+            const u64 hid = strtoull(ent.name, NULL, 16);
+            if ((hid >> 56) != (want_sw2 ? 0x04u : 0x01u) || hid == target_tid)
+                continue;
+            char npdm_path[FS_MAX_PATH], ci_path[FS_MAX_PATH];
+            snprintf(npdm_path, sizeof(npdm_path), "%s/%s/main.npdm", host_roots[r], ent.name);
+            snprintf(ci_path, sizeof(ci_path), "%s/%s/codeinfo.bin", host_roots[r], ent.name);
+            u8 *nbuf = NULL, *cbuf = NULL;
+            size_t nsz = 0, csz = 0;
+            if (sd_read_file_alloc(sd, npdm_path, &nbuf, &nsz, HOME_FWD_MAX_NPDM_SIZE) &&
+                sd_read_file_alloc(sd, ci_path, &cbuf, &csz, 0x1a4) &&
+                csz == 0x1a4 && cbuf[0x1a0] != 0 &&
+                donor_matches_target(nbuf, nsz, target_tid, want_bits)) {
+                memcpy(out_code_info, cbuf, 0x1a4);
+                *out_donor_npdm = nbuf;
+                *out_donor_npdm_sz = nsz;
+                nbuf = NULL;
+                ok = true;
+            }
+            free(nbuf);
+            free(cbuf);
+        }
+        fsDirClose(&dir);
+        if (ok) return true;
+    }
+
+    return false;
+}
+
+static bool sd_file_exists(FsFileSystem* sd, const char* path) {
+    FsFile f = {};
+    if (R_FAILED(nupRawFsOpenFile(sd, path, FsOpenMode_Read, &f)))
+        return false;
+    serviceClose(&f.s);
     return true;
+}
+
+static const char* find_nup_loader_nro_path(FsFileSystem* sd) {
+    static const char* const candidates[] = {
+        "/switch/nup-loader/nup-loader.nro",
+        "/switch/nup-loader.nro",
+        "/kaihen/programs/nup-loader.nro",
+        "/nup-loader.nro",
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (sd_file_exists(sd, candidates[i]))
+            return candidates[i];
+    }
+    return candidates[0];
+}
+
+// Loads a SW2FWD01 universal loader_main if present on SD, else falls back to /kaihen/bin/game/main.
+static bool load_forwarder_main(FsFileSystem* sd, const NupEntry* entry,
+                                u8** out_main, size_t* out_sz,
+                                bool* out_used_universal) {
+    *out_main = NULL;
+    *out_sz = 0;
+    if (out_used_universal) *out_used_universal = false;
+
+    static const char* const loader_paths[] = {
+        "/kaihen/bin/game/loader_main",
+        "/switch/nup-loader/loader_main",
+        "/switch/sw2-nro-forwarder/loader_main",
+        "/kaihen/bin/game/main",
+    };
+    u8* raw = NULL;
+    size_t raw_sz = 0;
+    for (size_t i = 0; i < sizeof(loader_paths) / sizeof(loader_paths[0]); i++) {
+        if (sd_read_file_alloc(sd, loader_paths[i], &raw, &raw_sz, 4 * 1024 * 1024))
+            break;
+    }
+    if (!raw) return false;
+
+    char target_nro[256];
+    char target_argv[HOME_FWD_ARGV_CAP];
+    snprintf(target_nro, sizeof(target_nro), "sdmc:%s", find_nup_loader_nro_path(sd));
+    snprintf(target_argv, sizeof(target_argv), "\"%s\" \"%s\"", target_nro, entry->path);
+
+    const bool ok = homeFwdPatchNso(raw, raw_sz, target_nro, target_argv, false,
+                                    out_main, out_sz, out_used_universal);
+    free(raw);
+    return ok;
 }
 
 // --- Public API ---
@@ -689,57 +449,7 @@ bool homeForwarderIsInstalled(FsFileSystem* sd, u64 title_id) {
     if (!sd || !title_id) return false;
     char p[96];
     snprintf(p, sizeof(p), "/kaihen/home/%016llx.txt", (unsigned long long)title_id);
-    FsFile f = {};
-    if (R_FAILED(nupRawFsOpenFile(sd, p, FsOpenMode_Read, &f)))
-        return false;
-    serviceClose(&f.s);
-    return true;
-}
-
-static bool read_game_npdm(FsFileSystem* sd, const NupEntry* entry, u8** out_buf, size_t* out_sz) {
-    *out_buf = NULL;
-    *out_sz = 0;
-    if (entry->is_nup) {
-        NupFileInfo exefs[NUP_MAX_EXEFS_FILES];
-        u32 cnt = 0;
-        if (!nupProbe(sd, entry->path, NULL, exefs, &cnt))
-            return false;
-        NupArchive nup = {};
-        if (R_FAILED(nupOpenFull(&nup, sd, entry->path)))
-            return false;
-        bool ok = false;
-        for (u32 i = 0; i < cnt; i++) {
-            if (strcmp(exefs[i].name, "main.npdm") == 0 && exefs[i].size >= 0x80 && exefs[i].size <= 0x4000) {
-                u8* b = (u8*)malloc((size_t)exefs[i].size);
-                if (b && R_SUCCEEDED(nupReadExefs(&nup, &exefs[i], 0, b, (size_t)exefs[i].size)) &&
-                    memcmp(b, "META", 4) == 0) {
-                    *out_buf = b;
-                    *out_sz = (size_t)exefs[i].size;
-                    ok = true;
-                } else {
-                    free(b);
-                }
-                break;
-            }
-        }
-        nupClose(&nup);
-        return ok;
-    }
-
-    char p[FS_MAX_PATH];
-    if (!nupRawResolveExefsDir(sd, entry->path, p, sizeof(p)))
-        return false;
-    const size_t dir_len = strlen(p);
-    if (dir_len >= sizeof(p) - sizeof("/main.npdm"))
-        return false;
-    memcpy(p + dir_len, "/main.npdm", sizeof("/main.npdm"));
-    if (sd_read_file_alloc(sd, p, out_buf, out_sz, 0x4000) &&
-        *out_sz >= 0x80 && memcmp(*out_buf, "META", 4) == 0)
-        return true;
-    free(*out_buf);
-    *out_buf = NULL;
-    *out_sz = 0;
-    return false;
+    return sd_file_exists(sd, p);
 }
 
 // --- Icon decode / resize / baseline JPEG encode (256x256 for Switch HOME) ---
@@ -1089,24 +799,10 @@ static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry
     }
 
     if (!*out_nacp) {
-        NacpStruct* n = (NacpStruct*)calloc(1, sizeof(NacpStruct));
-        if (n) {
-            NacpLanguageEntry* langs = (NacpLanguageEntry*)n;
-            for (int l = 0; l < 16; l++) {
-                snprintf(langs[l].name, sizeof(langs[l].name), "%s", entry->label);
-                snprintf(langs[l].author, sizeof(langs[l].author), "nup-loader");
-            }
-            n->startup_user_account = 1;
-            n->supported_language_flag = 0xFFFFu;
-            n->presence_group_id = entry->title_id;
-            snprintf(n->display_version, sizeof(n->display_version), "1.0.0");
-            n->add_on_content_base_id = entry->title_id + 0x1000ull;
-            n->save_data_owner_id = entry->title_id;
-            n->user_account_save_data_size = 0x1000000;
-            n->user_account_save_data_journal_size = 0x1000000;
-            n->logo_type = 2; // Nintendo
-            *out_nacp = (u8*)n;
-            *out_nacp_sz = sizeof(NacpStruct);
+        *out_nacp = (u8*)calloc(1, 0x4000);
+        if (*out_nacp) {
+            *out_nacp_sz = 0x4000;
+            homeFwdFinalizeNacp(*out_nacp, entry->title_id, entry->label, "nup-loader");
             // Auto-create missing control.nacp in RAW dump folder for future launches/HBMenu
             if (!entry->is_nup) {
                 char p[FS_MAX_PATH];
@@ -1115,12 +811,7 @@ static void load_or_build_control_assets(FsFileSystem* sd, const NupEntry* entry
             }
         }
     } else {
-        // Clear BCAT fields so offline launch never blocks
-        NacpStruct* n = (NacpStruct*)(*out_nacp);
-        if (n->supported_language_flag == 0)
-            n->supported_language_flag = 0xFFFFu;
-        n->bcat_delivery_cache_storage_size = 0;
-        memset(n->bcat_passphrase, 0, sizeof(n->bcat_passphrase));
+        homeFwdFinalizeNacp(*out_nacp, entry->title_id, entry->label, "nup-loader");
     }
 
     if (!*out_icon) {
@@ -1188,105 +879,87 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
 
     u8* hbl_main = NULL;
     size_t hbl_main_sz = 0;
-    if (!sd_read_file_alloc(sd, "/kaihen/bin/game/main", &hbl_main, &hbl_main_sz, 2 * 1024 * 1024)) {
-        set_msg(out_msg, out_msg_sz, "HOME install: /kaihen/bin/game/main missing");
+    bool used_universal = false;
+    if (!load_forwarder_main(sd, entry, &hbl_main, &hbl_main_sz, &used_universal)) {
+        set_msg(out_msg, out_msg_sz, "HOME install: loader_main and /kaihen/bin/game/main missing");
         return MAKERESULT(Module_Libnx, LibnxError_NotFound);
     }
 
-    u8* npdm = NULL;
-    size_t npdm_sz = 0;
-    if (!read_game_npdm(sd, entry, &npdm, &npdm_sz)) {
+    // Capture a matching donor's Nintendo-signed main.npdm + CodeVerificationData (0x1a4)
+    // and patch only ACI0.program_id so ACID/ACI0 permissions and RSA Sig2 match Loader.
+    u8 donor_code_info[0x1a4] = {};
+    u8* donor_npdm = NULL;
+    size_t donor_npdm_sz = 0;
+    if (!capture_matching_donor(sd, entry->title_id, donor_code_info, &donor_npdm, &donor_npdm_sz)) {
         free(hbl_main);
-        set_msg(out_msg, out_msg_sz, "HOME install: failed to read game main.npdm");
+        const bool is_sw2 = ((entry->title_id >> 56) == 0x04u);
+        set_msg(out_msg, out_msg_sz,
+                is_sw2 ? "HOME install: need Switch 2 (04...) donor (launch hbmenu from a Sw2 title or add SeedSwap host)"
+                       : "HOME install: need Switch 1 (01...) donor (launch hbmenu from a Sw1 title or add SeedSwap host)");
         return MAKERESULT(Module_Libnx, LibnxError_NotFound);
     }
 
-    // Raise unsigned META sysres (+0x14) to at least 64 MiB (Sw1) / 96 MiB (Sw2) and stack >= 1 MiB
     const bool is_sw1 = ((entry->title_id >> 56) == 0x01u);
     const u32 min_sysres = is_sw1 ? 0x4000000u : 0x6000000u;
-    u32 cur_sysres = 0, cur_stack = 0;
-    memcpy(&cur_sysres, npdm + 0x14, 4);
-    memcpy(&cur_stack, npdm + 0x1c, 4);
-    if (cur_sysres < min_sysres) {
-        cur_sysres = min_sysres;
-        memcpy(npdm + 0x14, &cur_sysres, 4);
-    }
-    if (cur_stack < 0x100000u) {
-        cur_stack = 0x100000u;
-        memcpy(npdm + 0x1c, &cur_stack, 4);
-    }
-
-    // Capture running donor's Nintendo-signed ACID + CodeVerificationData so Loader
-    // accepts our unsigned Program NCA via seedswap-sig.nso (SIG_CODEINFO).
-    u8 donor_code_info[0x1a4] = {};
-    u8* donor_acid = NULL;
-    size_t donor_acid_sz = 0;
-    const bool have_donor_cv = capture_donor_verification(donor_code_info, &donor_acid, &donor_acid_sz);
-    if (have_donor_cv) {
-        u8* spliced = NULL;
-        size_t spliced_sz = 0;
-        if (splice_donor_acid(npdm, npdm_sz, donor_acid, donor_acid_sz, &spliced, &spliced_sz)) {
-            free(npdm);
-            npdm = spliced;
-            npdm_sz = spliced_sz;
-        }
-        free(donor_acid);
+    u8* npdm = NULL;
+    size_t npdm_sz = 0;
+    char npdm_err[128] = {};
+    const bool npdm_ok = homeFwdPatchDonorNpdm(donor_npdm, donor_npdm_sz,
+                                               entry->title_id, min_sysres, 0x100000u,
+                                               &npdm, &npdm_sz, npdm_err, sizeof(npdm_err));
+    free(donor_npdm);
+    if (!npdm_ok) {
+        free(hbl_main);
+        set_msg(out_msg, out_msg_sz, "HOME install: %s", npdm_err[0] ? npdm_err : "donor NPDM patch failed");
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
 
     u8 *nacp = NULL, *icon = NULL;
     size_t nacp_sz = 0, icon_sz = 0;
     load_or_build_control_assets(sd, entry, &nacp, &nacp_sz, &icon, &icon_sz);
 
-    u8 *prog_pfs0 = NULL, *ctrl_romfs = NULL, *meta_pfs0 = NULL;
-    size_t prog_pfs0_sz = 0, ctrl_romfs_sz = 0, meta_pfs0_sz = 0;
+    u8 *prog_pfs0 = NULL, *prog_romfs = NULL, *ctrl_romfs = NULL, *meta_pfs0 = NULL;
+    size_t prog_pfs0_sz = 0, prog_romfs_sz = 0, ctrl_romfs_sz = 0, meta_pfs0_sz = 0;
+    HomeFwdNcaSection prog_secs[2] = {};
+    HomeFwdNcaSection ctrl_sec = {};
+    HomeFwdNcaSection meta_sec = {};
     u8 *prog_nca = NULL, *ctrl_nca = NULL, *meta_nca = NULL;
     size_t prog_nca_sz = 0, ctrl_nca_sz = 0, meta_nca_sz = 0;
     u8 prog_sha[32] = {}, ctrl_sha[32] = {}, meta_sha[32] = {}, prog_hdr_hash[32] = {};
     Result rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
 
-    const PfsFile prog_files[2] = {
+    static const char k_note[] = "nup-loader Switch 2 HOME forwarder\n";
+    const HomeFwdPfsFile prog_files[2] = {
         { "main", hbl_main, hbl_main_sz },
         { "main.npdm", npdm, npdm_sz },
     };
+    const HomeFwdPfsFile note_files[1] = {
+        { "nup_fwd.txt", (const u8*)k_note, sizeof(k_note) - 1u },
+    };
     if (!nacp || !icon ||
-        !build_pfs0(prog_files, 2, &prog_pfs0, &prog_pfs0_sz) ||
-        !build_pfs0_nca(entry->title_id, 0, prog_pfs0, prog_pfs0_sz, header_key,
-                        have_donor_cv ? donor_code_info : NULL,
-                        &prog_nca, &prog_nca_sz, prog_sha, prog_hdr_hash) ||
-        !build_control_romfs(nacp, nacp_sz, icon, icon_sz, &ctrl_romfs, &ctrl_romfs_sz) ||
-        !build_romfs_nca(entry->title_id, 2, ctrl_romfs, ctrl_romfs_sz, header_key,
-                         &ctrl_nca, &ctrl_nca_sz, ctrl_sha)) {
+        !homeFwdBuildPfs0(prog_files, 2, &prog_pfs0, &prog_pfs0_sz) ||
+        !homeFwdBuildSmallRomfs(note_files, 1, &prog_romfs, &prog_romfs_sz) ||
+        !homeFwdBuildPfsSection(prog_pfs0, prog_pfs0_sz, &prog_secs[0]) ||
+        !homeFwdBuildIvfcSection(prog_romfs, prog_romfs_sz, &prog_secs[1]) ||
+        !build_encrypted_nca(entry->title_id, 0, prog_secs, 2, header_key, donor_code_info,
+                             &prog_nca, &prog_nca_sz, prog_sha, prog_hdr_hash) ||
+        !homeFwdBuildControlRomfs(nacp, nacp_sz, icon, icon_sz, &ctrl_romfs, &ctrl_romfs_sz) ||
+        !homeFwdBuildIvfcSection(ctrl_romfs, ctrl_romfs_sz, &ctrl_sec) ||
+        !build_encrypted_nca(entry->title_id, 2, &ctrl_sec, 1, header_key, NULL,
+                             &ctrl_nca, &ctrl_nca_sz, ctrl_sha, NULL)) {
         set_msg(out_msg, out_msg_sz, "HOME install: NCA build failed (OOM)");
         goto cleanup;
     }
 
-    // Build packaged CNMT (header 0x20 + ApplicationExtendedHeader 0x10 + 2 PackagedContentInfo 0x38 each + 0x20 digest)
-    u8 cnmt[0x20 + 0x10 + 2 * 0x38 + 0x20] = {};
-    wr64(cnmt + 0x00, entry->title_id);
-    wr32(cnmt + 0x08, 0);                 // version = 0
-    cnmt[0x0c] = NcmContentMetaType_Application; // 0x80
-    wr16(cnmt + 0x0e, 0x10);              // extended_header_size
-    wr16(cnmt + 0x10, 2);                 // content_count (Program + Control)
-    wr16(cnmt + 0x12, 0);                 // content_meta_count
-    // Extended header at +0x20
-    wr64(cnmt + 0x20, entry->title_id | 0x800ull); // patch_id
-    // Entry 0: Program at +0x30
-    memcpy(cnmt + 0x30, prog_sha, 32);
-    memcpy(cnmt + 0x50, prog_sha, 16);
-    for (int i = 0; i < 6; i++) cnmt[0x60 + i] = (u8)((prog_nca_sz >> (8 * i)) & 0xFFu);
-    cnmt[0x66] = NcmContentType_Program;
-    // Entry 1: Control at +0x68
-    memcpy(cnmt + 0x68, ctrl_sha, 32);
-    memcpy(cnmt + 0x88, ctrl_sha, 16);
-    for (int i = 0; i < 6; i++) cnmt[0x98 + i] = (u8)((ctrl_nca_sz >> (8 * i)) & 0xFFu);
-    cnmt[0x9e] = NcmContentType_Control;
-
+    u8 cnmt[0xC0];
+    homeFwdBuildCnmt(entry->title_id, prog_sha, prog_nca_sz, ctrl_sha, ctrl_nca_sz, cnmt);
     char cnmt_name[64];
     snprintf(cnmt_name, sizeof(cnmt_name), "Application_%016llx.cnmt", (unsigned long long)entry->title_id);
-    const PfsFile meta_files[1] = { { cnmt_name, cnmt, sizeof(cnmt) } };
-    if (!build_pfs0(meta_files, 1, &meta_pfs0, &meta_pfs0_sz) ||
-        !build_pfs0_nca(entry->title_id, 1, meta_pfs0, meta_pfs0_sz, header_key,
-                        NULL, &meta_nca, &meta_nca_sz, meta_sha, NULL)) {
+    const HomeFwdPfsFile meta_files[1] = { { cnmt_name, cnmt, sizeof(cnmt) } };
+    if (!homeFwdBuildPfs0(meta_files, 1, &meta_pfs0, &meta_pfs0_sz) ||
+        !homeFwdBuildPfsSection(meta_pfs0, meta_pfs0_sz, &meta_sec) ||
+        !build_encrypted_nca(entry->title_id, 1, &meta_sec, 1, header_key, NULL,
+                             &meta_nca, &meta_nca_sz, meta_sha, NULL)) {
         set_msg(out_msg, out_msg_sz, "HOME install: Meta NCA build failed");
         goto cleanup;
     }
@@ -1350,29 +1023,12 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     mkey.install_type = NcmContentInstallType_Full;
 
     if (R_SUCCEEDED(rc)) {
-        // NCM database record: NcmContentMetaHeader (8) + AppExtHdr (16) + 3 * NcmContentInfo (24) = 96 bytes
-        const bool is_s2 = ((entry->title_id >> 56) == 0x04u);
-        u8 dbrec[8 + 16 + 3 * 24] = {};
-        wr16(dbrec + 0, 16); // extended_header_size
-        wr16(dbrec + 2, 3);  // content_count (Meta + Program + Control)
-        if (is_s2) dbrec[7] = 1;
-        wr64(dbrec + 8, entry->title_id | 0x800ull);
-        // ContentInfo[0]: Meta
-        memcpy(dbrec + 24, meta_sha, 16);
-        for (int i = 0; i < 6; i++) dbrec[24 + 16 + i] = (u8)((meta_nca_sz >> (8 * i)) & 0xFFu);
-        if (is_s2) dbrec[24 + 21] = 1;
-        dbrec[24 + 22] = NcmContentType_Meta;
-        // ContentInfo[1]: Program
-        memcpy(dbrec + 48, prog_sha, 16);
-        for (int i = 0; i < 6; i++) dbrec[48 + 16 + i] = (u8)((prog_nca_sz >> (8 * i)) & 0xFFu);
-        if (is_s2) dbrec[48 + 21] = 1;
-        dbrec[48 + 22] = NcmContentType_Program;
-        // ContentInfo[2]: Control
-        memcpy(dbrec + 72, ctrl_sha, 16);
-        for (int i = 0; i < 6; i++) dbrec[72 + 16 + i] = (u8)((ctrl_nca_sz >> (8 * i)) & 0xFFu);
-        if (is_s2) dbrec[72 + 21] = 1;
-        dbrec[72 + 22] = NcmContentType_Control;
-
+        u8 dbrec[96];
+        homeFwdBuildNcmMetaRecord(entry->title_id,
+                                  meta_sha, meta_nca_sz,
+                                  prog_sha, prog_nca_sz,
+                                  ctrl_sha, ctrl_nca_sz,
+                                  dbrec);
         rc = ncmContentMetaDatabaseSet(&db, &mkey, dbrec, sizeof(dbrec));
         if (R_SUCCEEDED(rc))
             rc = ncmContentMetaDatabaseCommit(&db);
@@ -1424,16 +1080,19 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
             target_storage == NcmStorageId_SdCard ? "SD" : "Internal",
             ctl_rc, avm_rc, code_rc, (unsigned)code_hd);
 
-    // Write /kaihen/codeinfo/<tid>.bin (SeedSwap 1.5 / kaihen#34 format: 0x20 hdr_hash + 0x1a4 donor_code_info)
-    if (have_donor_cv) {
+    // Write /kaihen/contents/<base_tid>/code_verification.bin (kaiHEN 20261201.1 / SeedSwap 1.5 format)
+    {
+        const u64 base_tid = entry->title_id & ~0xfffull;
+        char cdir[96], cvpath[128];
         nupRawFsCreateDir(sd, "/kaihen");
-        nupRawFsCreateDir(sd, "/kaihen/codeinfo");
-        char cipath[96];
-        snprintf(cipath, sizeof(cipath), "/kaihen/codeinfo/%016llx.bin", (unsigned long long)entry->title_id);
+        nupRawFsCreateDir(sd, "/kaihen/contents");
+        snprintf(cdir, sizeof(cdir), "/kaihen/contents/%016llx", (unsigned long long)base_tid);
+        nupRawFsCreateDir(sd, cdir);
+        snprintf(cvpath, sizeof(cvpath), "%s/code_verification.bin", cdir);
         u8 cirec[0x20 + 0x1a4] = {};
         memcpy(cirec, prog_hdr_hash, 0x20);
         memcpy(cirec + 0x20, donor_code_info, 0x1a4);
-        sd_write_file(sd, cipath, cirec, sizeof(cirec));
+        sd_write_file(sd, cvpath, cirec, sizeof(cirec));
     }
 
     // Record /kaihen/home/<tid>.txt (game path) and .ids (for clean uninstall)
@@ -1451,8 +1110,9 @@ Result homeForwarderInstall(FsFileSystem* sd, const NupEntry* entry,
     sd_write_file(sd, tpath, entry->path, strlen(entry->path));
     sd_write_file(sd, ipath, &ids, sizeof(ids));
 
-    set_msg(out_msg, out_msg_sz, "HOME (%s ctl=%x code=%x hd=%u): %s",
+    set_msg(out_msg, out_msg_sz, "HOME (%s%s ctl=%x code=%x hd=%u): %s",
             target_storage == NcmStorageId_SdCard ? "SD" : "Int",
+            used_universal ? " direct" : "",
             ctl_rc, code_rc, (unsigned)code_hd, entry->label);
     rc = 0;
 
@@ -1460,8 +1120,13 @@ cleanup:
     free(meta_nca);
     free(ctrl_nca);
     free(prog_nca);
+    free(meta_sec.data);
+    free(ctrl_sec.data);
+    free(prog_secs[1].data);
+    free(prog_secs[0].data);
     free(meta_pfs0);
     free(ctrl_romfs);
+    free(prog_romfs);
     free(prog_pfs0);
     free(icon);
     free(nacp);
@@ -1526,8 +1191,11 @@ Result homeForwarderRemove(FsFileSystem* sd, u64 title_id,
     }
     free(idbuf);
 
-    char cipath[96];
+    char cvpath[128], cipath[96];
+    snprintf(cvpath, sizeof(cvpath), "/kaihen/contents/%016llx/code_verification.bin",
+             (unsigned long long)(title_id & ~0xfffull));
     snprintf(cipath, sizeof(cipath), "/kaihen/codeinfo/%016llx.bin", (unsigned long long)title_id);
+    nupRawFsDeleteFile(sd, cvpath);
     nupRawFsDeleteFile(sd, cipath);
     nupRawFsDeleteFile(sd, tpath);
     nupRawFsDeleteFile(sd, ipath);

@@ -14,6 +14,7 @@ typedef struct {
     const char* mod_name;
     volatile u32 hits;
     u32 logged;
+    u32 rate_prev; // hits at the last [trace-rate] report
     u64 first_x0;
     u64 first_x1;
     u64 first_lr;
@@ -34,6 +35,7 @@ typedef struct {
 static bool g_trace_enabled = false;
 static const ModuleSet* g_trace_mods = NULL;
 static TraceSlot g_slots[NUP_TRACE_MAX_SLOTS];
+static u32 g_rate_last_ms = 0;
 static u32 g_slot_count = 0;
 // alloc_slot() can run on game threads (nvnDeviceGetProcAddress hook) at the
 // same time as the loader thread, so slot allocation is serialized.
@@ -71,6 +73,7 @@ void nupTraceReset(bool enabled) {
     g_last_drained_seq = 0;
     g_dropped_total = 0;
     g_hb_last_seq = 0;
+    g_rate_last_ms = 0;
     g_hb_inactive_ms = 0;
     g_hb_snapshot_dumped = false;
     memset(g_slots, 0, sizeof(g_slots));
@@ -209,6 +212,7 @@ static u64 alloc_slot_locked(const char* mod_name, const char* sym_name, u64 tar
     g_slots[idx].mod_name = mod_name ? mod_name : "?";
     g_slots[idx].hits = 0;
     g_slots[idx].logged = 0;
+    g_slots[idx].rate_prev = 0;
     // Publish the slot only once it is filled in (nupTraceRecord reads it lock-free).
     __atomic_store_n(&g_slot_count, idx + 1u, __ATOMIC_RELEASE);
     return (u64)(uintptr_t)(nup_trace_tramp_table + (size_t)idx * 8u);
@@ -420,7 +424,41 @@ void nupTracePollHeartbeat(u32 elapsed_ms, bool boot_phase) {
         }
     }
 
-    // 3. Inactivity snapshot: if no new traced calls arrived for >= 2000ms, log a
+    // 3. Call rates: [trace-api] only reports an API's first call, so every 5 s list the most
+    // called APIs since the last report. Shows whether a game is still presenting frames
+    // (eglSwapBuffers / PresentBuffer) and what a busy thread keeps calling.
+    if (!boot_phase && elapsed_ms - g_rate_last_ms >= 5000u) {
+        enum { TOP = 8 };
+        u32 top_idx[TOP], top_n[TOP], n_top = 0;
+        for (u32 i = 0; i < slot_count; i++) {
+            const u32 h = __atomic_load_n(&g_slots[i].hits, __ATOMIC_ACQUIRE);
+            const u32 d = h - g_slots[i].rate_prev;
+            g_slots[i].rate_prev = h;
+            if (!d || !g_slots[i].mod_name || !g_slots[i].name)
+                continue;
+            u32 k = n_top < TOP ? n_top++ : TOP;
+            if (k == TOP) {
+                if (d <= top_n[TOP - 1])
+                    continue;
+                k = TOP - 1;
+            }
+            while (k > 0 && top_n[k - 1] < d) {
+                top_idx[k] = top_idx[k - 1];
+                top_n[k] = top_n[k - 1];
+                k--;
+            }
+            top_idx[k] = i;
+            top_n[k] = d;
+        }
+        nupLogBufferedf("[trace-rate %ums] top calls in last %ums:%s\n", elapsed_ms,
+                        elapsed_ms - g_rate_last_ms, n_top ? "" : " none");
+        for (u32 k = 0; k < n_top; k++)
+            nupLogBufferedf("  %u x [%s] %s\n", top_n[k], g_slots[top_idx[k]].mod_name,
+                            g_slots[top_idx[k]].name);
+        g_rate_last_ms = elapsed_ms;
+    }
+
+    // 4. Inactivity snapshot: if no new traced calls arrived for >= 2000ms, log a
     // snapshot (note: inactivity alone does not prove a deadlock).
     if (cur_seq == g_hb_last_seq && cur_seq > 0) {
         g_hb_inactive_ms += (boot_phase ? 100u : 1000u);
