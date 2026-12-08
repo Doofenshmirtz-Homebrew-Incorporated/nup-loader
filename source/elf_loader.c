@@ -237,12 +237,14 @@ static bool parse_mod0(LoadedModule* mod) {
     mod->mod0_off = mod_off;
     // Compute the dynamic / module-object offsets in 64-bit and bound them against the
     // image, so a negative rel or an out-of-range value cannot point past total_size.
+    // Both are accessed through structs of u64 fields, so they must be 8-byte aligned.
     const s64 dyn_rel64 = (s64)mod_off + (s64)dyn_rel;
-    if (dyn_rel64 < 0 || (u64)dyn_rel64 > mod->total_size)
+    if (dyn_rel64 < 0 || (u64)dyn_rel64 > mod->total_size || (dyn_rel64 & 7) != 0)
         return false;
     mod->dynamic_off = (u64)dyn_rel64;
     const s64 mod_obj64 = (s64)mod_off + (s64)mod_obj_rel;
-    mod->module_object_off = (mod_obj_rel && mod_obj64 >= 0 && (u64)mod_obj64 <= mod->total_size)
+    mod->module_object_off = (mod_obj_rel && mod_obj64 >= 0 && (u64)mod_obj64 <= mod->total_size &&
+                              (mod_obj64 & 7) == 0)
                              ? (u64)mod_obj64 : 0;
     const NupElf64_Dyn* dyn = (const NupElf64_Dyn*)(base + mod->dynamic_off);
 
