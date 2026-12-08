@@ -1392,7 +1392,10 @@ static u64 lookup_in_module(const LoadedModule* mod, const char* name, bool* out
             const u32* buckets = ht + 2;
             const u32* chains = buckets + nbucket;
             const u32 hv = sysv_elf_hash(name);
-            for (u32 i = buckets[hv % nbucket]; i != 0 && i < nchain && i < mod->sym_count; i = chains[i]) {
+            // A chain longer than nchain entries revisits an index, i.e. it is a cycle in a
+            // forged table: stop after nchain steps instead of looping forever.
+            u32 i = buckets[hv % nbucket];
+            for (u32 steps = 0; i != 0 && i < nchain && i < mod->sym_count && steps < nchain; i = chains[i], steps++) {
                 if (syms[i].st_shndx == 0 || syms[i].st_value == 0 || syms[i].st_name >= mod->strsz)
                     continue;
                 if (ELF64_ST_BIND(syms[i].st_info) == 0 || (syms[i].st_other & 3) == 1 || (syms[i].st_other & 3) == 2)
