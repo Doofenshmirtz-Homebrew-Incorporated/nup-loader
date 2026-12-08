@@ -244,6 +244,23 @@ static u32 settings_flags(void) {
     return f;
 }
 
+#define NUPVFS_CONFIG_DIR   "/kaihen/config"
+#define NUPVFS_CONFIG_PATH  NUPVFS_CONFIG_DIR "/nupvfs.cfg"
+#define CBUTTON_CONFIG_PATH NUPVFS_CONFIG_DIR "/cbutton.cfg"
+
+// Opens a config file in /kaihen/config for reading. Older builds kept it
+// directly in /kaihen: if only that copy exists, it is moved here first.
+static Result open_config(const char* path, const char* legacy_path, FsFile* out) {
+    Result rc = fsFsOpenFile(&g_sd, path, FsOpenMode_Read, out);
+    if (R_SUCCEEDED(rc))
+        return rc;
+    fsFsCreateDirectory(&g_sd, NUPVFS_CONFIG_DIR);
+    if (R_FAILED(fsFsRenameFile(&g_sd, legacy_path, path)))
+        return rc;
+    fsFsCommit(&g_sd);
+    return fsFsOpenFile(&g_sd, path, FsOpenMode_Read, out);
+}
+
 static void settings_save(void) {
     if (!g_sd_ready)
         return;
@@ -259,10 +276,11 @@ static void settings_save(void) {
         (unsigned)g_settings[6].value);
     if (n <= 0)
         return;
-    fsFsDeleteFile(&g_sd, "/kaihen/nupvfs.cfg");
-    fsFsCreateFile(&g_sd, "/kaihen/nupvfs.cfg", n, 0);
+    fsFsCreateDirectory(&g_sd, NUPVFS_CONFIG_DIR);
+    fsFsDeleteFile(&g_sd, NUPVFS_CONFIG_PATH);
+    fsFsCreateFile(&g_sd, NUPVFS_CONFIG_PATH, n, 0);
     FsFile f = {};
-    if (R_SUCCEEDED(fsFsOpenFile(&g_sd, "/kaihen/nupvfs.cfg", FsOpenMode_Write, &f))) {
+    if (R_SUCCEEDED(fsFsOpenFile(&g_sd, NUPVFS_CONFIG_PATH, FsOpenMode_Write, &f))) {
         fsFileWrite(&f, 0, buf, (size_t)n, FsWriteOption_Flush);
         fsFileClose(&f);
         fsFsCommit(&g_sd);
@@ -273,7 +291,7 @@ static void settings_load(void) {
     if (!g_sd_ready)
         return;
     FsFile f = {};
-    if (R_FAILED(fsFsOpenFile(&g_sd, "/kaihen/nupvfs.cfg", FsOpenMode_Read, &f)))
+    if (R_FAILED(open_config(NUPVFS_CONFIG_PATH, "/kaihen/nupvfs.cfg", &f)))
         return;
     char buf[512] = {};
     u64 got = 0;
@@ -503,7 +521,7 @@ static u64 read_cbutton_donor_tid(void) {
     if (!g_sd_ready)
         return 0;
     FsFile f = {};
-    if (R_FAILED(fsFsOpenFile(&g_sd, "/kaihen/cbutton.cfg", FsOpenMode_Read, &f)))
+    if (R_FAILED(open_config(CBUTTON_CONFIG_PATH, "/kaihen/cbutton.cfg", &f)))
         return 0;
     char buf[256] = {};
     u64 got = 0;
@@ -585,7 +603,7 @@ static void trigger_cbutton_hbmenu(void) {
 
     nupLogf("[cbutton] ClearNextPackage=0x%x ArmNextLaunch=0x%x\n", clr_rc, arm_rc);
 
-    // 4. Optional immediate donor launch if configured in /kaihen/cbutton.cfg and idle on HOME
+    // 4. Optional immediate donor launch if configured in /kaihen/config/cbutton.cfg and idle on HOME
     const u64 donor_tid = read_cbutton_donor_tid();
     if (donor_tid) {
         u64 app_pid = 0;
